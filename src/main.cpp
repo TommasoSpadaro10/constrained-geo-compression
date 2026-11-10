@@ -5,13 +5,13 @@
 #include "neuron.hpp"
 
 int main() {
-    std::cout << "??? Avvio Hyperuranion Neural Engine (C++20 + C Kernels)...\n\n";
+    std::cout << "🚀 Avvio Hyperuranion Neural Engine (C++20 + C Kernels)...\n\n";
 
     /* Creazione di una rete neurale per classificazione / XOR esteso:
        Input: 3 feature
        Hidden 1: 8 neuroni con attivazione GELU
        Hidden 2: 4 neuroni con attivazione LeakyReLU
-       Output: 2 neuroni con attivazione Sigmoid (probabilit??) */
+       Output: 2 neuroni con attivazione Sigmoid (probabilità) */
     nn::NeuralNetwork model;
     model.add_layer(3, 8, nn::Activation::GELU);
     model.add_layer(8, 4, nn::Activation::LeakyReLU);
@@ -45,14 +45,14 @@ int main() {
         for (size_t j = 0; j < y.size(); ++j) {
             std::cout << y[j] << (j + 1 < y.size() ? ", " : "");
         }
-        std::cout << "] (Probabilit??: " << y[0] * 100.0f << "% vs " << y[1] * 100.0f << "%)\n";
+        std::cout << "] (Probabilità: " << y[0] * 100.0f << "% vs " << y[1] * 100.0f << "%)\n";
     }
 
     auto end_time = std::chrono::high_resolution_clock::now();
     auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(end_time - start_time).count();
 
-    std::cout << "\n??? Forward pass completato in " << elapsed_us << " microsecondi.\n";
-    std::cout << "??? Tutti i kernel matematici C e i moduli C++20 sono stati verificati con successo!\n";
+    std::cout << "\n⚡ Forward pass completato in " << elapsed_us << " microsecondi.\n";
+    std::cout << "✅ Tutti i kernel matematici C e i moduli C++20 sono stati verificati con successo!\n";
 
     return 0;
 }
