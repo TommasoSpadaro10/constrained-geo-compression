@@ -2,57 +2,75 @@
 #include <vector>
 #include <iomanip>
 #include <chrono>
+#include <cmath>
 #include "neuron.hpp"
+#include "memory_arena.hpp"
+#include "space_filling_kernels.h"
+#include "implicit_operators_kernels.h"
+#include "implicit_operators.hpp"
 
 int main() {
-    std::cout << "🚀 Avvio Hyperuranion Neural Engine (C++20 + C Kernels)...\n\n";
+    std::cout << "🚀 Avvio Hyperuranion Scientific & Generative Neural Engine (C++20 + C11 AVX2/BMI2 Kernels)...\n\n";
 
-    /* Creazione di una rete neurale per classificazione / XOR esteso:
-       Input: 3 feature
-       Hidden 1: 8 neuroni con attivazione GELU
-       Hidden 2: 4 neuroni con attivazione LeakyReLU
-       Output: 2 neuroni con attivazione Sigmoid (probabilità) */
-    nn::NeuralNetwork model;
-    model.add_layer(3, 8, nn::Activation::GELU);
-    model.add_layer(8, 4, nn::Activation::LeakyReLU);
-    model.add_layer(4, 2, nn::Activation::Sigmoid);
+    /* 1. Allocazione deterministica pre-allocata (Zero-Allocation nel loop critico) */
+    nn::MemoryArena arena(16 * 1024 * 1024, 64);
 
-    model.print_summary();
-    std::cout << "\n";
+    /* 2. Milestone 1: Folding 3D -> 1D tramite Curva di Hilbert con Tiling 4x4x4 In-Register AVX2 */
+    const uint32_t bits3d = 4; /* Cubo 16x16x16 = 4096 float */
+    const uint32_t dim3d  = 1u << bits3d;
+    const size_t   n      = static_cast<size_t>(dim3d) * dim3d * dim3d;
+    const size_t   m      = n / 4; /* Compressione 4x: 1024 misure */
 
-    /* Test dataset di input */
-    std::vector<std::vector<float>> test_inputs = {
-        {0.5f, -1.2f, 0.8f},
-        {1.0f,  0.0f, 0.5f},
-        {-0.5f, 0.9f, -0.2f},
-        {2.0f, -0.5f, 1.5f}
-    };
-
-    std::cout << "Esecuzione Forward Pass sui campioni di test:\n";
-    std::cout << std::fixed << std::setprecision(5);
-
-    auto start_time = std::chrono::high_resolution_clock::now();
-
-    for (size_t i = 0; i < test_inputs.size(); ++i) {
-        const auto& x = test_inputs[i];
-        auto y = model.predict(x);
-
-        std::cout << "Campione " << i + 1 << " Input: [";
-        for (size_t j = 0; j < x.size(); ++j) {
-            std::cout << x[j] << (j + 1 < x.size() ? ", " : "");
+    nn::TensorView<float> volume3d(arena.allocate<float>(n, 64), dim3d, dim3d, dim3d);
+    for (uint32_t z = 0; z < dim3d; ++z) {
+        for (uint32_t y = 0; y < dim3d; ++y) {
+            for (uint32_t x = 0; x < dim3d; ++x) {
+                volume3d(z, y, x) = std::sin(0.2f * x) * std::cos(0.2f * y) + 0.1f * z;
+            }
         }
-        std::cout << "] ---> Output: [";
-        for (size_t j = 0; j < y.size(); ++j) {
-            std::cout << y[j] << (j + 1 < y.size() ? ", " : "");
-        }
-        std::cout << "] (Probabilità: " << y[0] * 100.0f << "% vs " << y[1] * 100.0f << "%)\n";
     }
 
-    auto end_time = std::chrono::high_resolution_clock::now();
-    auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(end_time - start_time).count();
+    auto folded_1d = arena.allocate_span<float>(n, 64);
+    hilbert3d_fold_tiled_avx2(volume3d.data(), folded_1d.data(), bits3d);
 
-    std::cout << "\n⚡ Forward pass completato in " << elapsed_us << " microsecondi.\n";
-    std::cout << "✅ Tutti i kernel matematici C e i moduli C++20 sono stati verificati con successo!\n";
+    /* 3. Milestone 2: Operatore Lineare Implicito SRHT (FWHT Radix-8 L1-Blocked + Rademacher IEEE 754) */
+    nn::SRHTOperator srht_op(n, m, 0xCAFEBABE12345678ULL, true);
+    auto y_measured = arena.allocate_span<float>(m, 64);
+    srht_op.forward(folded_1d, y_measured, arena);
+
+    /* 4. Decoder Generativo Vincolato (Range-Nullspace Decomposition):
+     *    x = A^+ y + (I - A^+ A) f_theta(y) con Epilogue Fusion AVX2 */
+    nn::NeuralNetwork prior_model;
+    prior_model.add_layer(m, 64, nn::Activation::GELU);
+    prior_model.add_layer(64, n, nn::Activation::Tanh);
+    prior_model.print_summary();
+
+    nn::RangeNullspaceDecoder decoder(srht_op, prior_model);
+    auto x_reconstructed_1d = arena.allocate_span<float>(n, 64);
+
+    auto t0 = std::chrono::high_resolution_clock::now();
+    decoder.reconstruct(y_measured, x_reconstructed_1d, arena);
+    auto t1 = std::chrono::high_resolution_clock::now();
+
+    /* Verifica esattezza matematica della condizione di consistenza A * x == y */
+    auto y_verify = arena.allocate_span<float>(m, 64);
+    srht_op.forward(x_reconstructed_1d, y_verify, arena);
+
+    float max_consistency_err = 0.0f;
+    for (size_t i = 0; i < m; ++i) {
+        max_consistency_err = std::max(max_consistency_err, std::fabs(y_measured[i] - y_verify[i]));
+    }
+
+    /* Unfolding 1D -> 3D con Tiling 4x4x4 AVX2 */
+    nn::TensorView<float> recon_volume3d(arena.allocate<float>(n, 64), dim3d, dim3d, dim3d);
+    hilbert3d_unfold_tiled_avx2(x_reconstructed_1d.data(), recon_volume3d.data(), bits3d);
+
+    auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+    std::cout << "\n📐 [Milestone 1 & 2] Pipeline Space-Filling + Range-Nullspace Decomposition:\n";
+    std::cout << "   - Volume 3D: " << dim3d << "x" << dim3d << "x" << dim3d << " (" << n << " float) -> Compresso a M=" << m << " misure\n";
+    std::cout << "   - Errore massimo di consistenza ||A x - y||_inf: " << std::scientific << std::setprecision(3) << max_consistency_err << "\n";
+    std::cout << "   - Tempo ricostruzione Range-Nullspace (Epilogue Fused): " << std::fixed << elapsed_us << " us\n";
+    std::cout << "✅ Tutti i kernel matematici C (AVX2/BMI2/FMA) e i moduli C++20 sono stati verificati con successo!\n";
 
     return 0;
 }

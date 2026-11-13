@@ -1,0 +1,401 @@
+#include <iostream>
+#include <vector>
+#include <cmath>
+#include <cstring>
+#include <cassert>
+#include <random>
+#include <chrono>
+#include <iomanip>
+
+#include "memory_arena.hpp"
+#include "space_filling_kernels.h"
+#include "implicit_operators_kernels.h"
+#include "implicit_operators.hpp"
+#include "neuron.hpp"
+
+static void check_true(bool cond, const char* msg) {
+    if (!cond) {
+        std::cerr << "[FAIL] " << msg << "\n";
+        std::exit(1);
+    }
+}
+
+/* 1. Test MemoryArena & TensorView */
+static void test_memory_arena() {
+    nn::MemoryArena arena(1024 * 1024, 64);
+    auto p1 = arena.allocate<float>(128, 32);
+    auto p2 = arena.allocate<float>(256, 64);
+    check_true((reinterpret_cast<uintptr_t>(p1) & 31u) == 0u, "MemoryArena 32-byte alignment");
+    check_true((reinterpret_cast<uintptr_t>(p2) & 63u) == 0u, "MemoryArena 64-byte alignment");
+
+    size_t used_before = arena.used();
+    {
+        nn::ArenaScope scope(arena);
+        nn::TensorView<float> tv(arena.allocate<float>(16 * 16 * 16, 64), 16, 16, 16);
+        check_true(tv.is_aligned(64), "TensorView 64-byte alignment");
+        tv(3, 5, 7) = 42.5f;
+        check_true(tv(3, 5, 7) == 42.5f, "TensorView 3D indexing");
+    }
+    check_true(arena.used() == used_before, "ArenaScope deterministic restore");
+    std::cout << "[PASS] Milestone 1 - MemoryArena (32/64B aligned) & TensorView\n";
+}
+
+/* 2. Test Biiettività Bit a Bit Morton & Hilbert 2D/3D (Scalar vs BMI2 / L1 LUT) */
+static void test_space_filling_bijectivity() {
+    /* Morton 2D */
+    for (uint32_t y = 0; y < 64; ++y) {
+        for (uint32_t x = 0; x < 64; ++x) {
+            uint32_t c_scalar = morton2d_encode_scalar(x, y);
+            uint32_t c_bmi2   = morton2d_encode_bmi2(x, y);
+            check_true(c_scalar == c_bmi2, "Morton2D encode scalar == BMI2");
+            uint32_t dx1, dy1, dx2, dy2;
+            morton2d_decode_scalar(c_scalar, &dx1, &dy1);
+            morton2d_decode_bmi2(c_bmi2, &dx2, &dy2);
+            check_true(dx1 == x && dy1 == y, "Morton2D decode scalar bijectivity");
+            check_true(dx2 == x && dy2 == y, "Morton2D decode BMI2 bijectivity");
+        }
+    }
+
+    /* Morton 3D */
+    for (uint32_t z = 0; z < 32; ++z) {
+        for (uint32_t y = 0; y < 32; ++y) {
+            for (uint32_t x = 0; x < 32; ++x) {
+                uint64_t c_scalar = morton3d_encode_scalar(x, y, z);
+                uint64_t c_bmi2   = morton3d_encode_bmi2(x, y, z);
+                check_true(c_scalar == c_bmi2, "Morton3D encode scalar == BMI2");
+                uint32_t dx1, dy1, dz1, dx2, dy2, dz2;
+                morton3d_decode_scalar(c_scalar, &dx1, &dy1, &dz1);
+                morton3d_decode_bmi2(c_bmi2, &dx2, &dy2, &dz2);
+                check_true(dx1 == x && dy1 == y && dz1 == z, "Morton3D decode scalar bijectivity");
+                check_true(dx2 == x && dy2 == y && dz2 == z, "Morton3D decode BMI2 bijectivity");
+            }
+        }
+    }
+
+    /* Hilbert 2D */
+    const uint32_t bits2d = 6; /* 64x64 */
+    const uint32_t dim2d  = 1u << bits2d;
+    std::vector<uint8_t> seen2d(dim2d * dim2d, 0);
+    for (uint32_t y = 0; y < dim2d; ++y) {
+        for (uint32_t x = 0; x < dim2d; ++x) {
+            uint32_t d_scalar = hilbert2d_xy2d_scalar(bits2d, x, y);
+            uint32_t d_lut    = hilbert2d_xy2d_lut(bits2d, x, y);
+            check_true(d_scalar == d_lut, "Hilbert2D encode scalar == LUT");
+            check_true(d_lut < dim2d * dim2d && seen2d[d_lut] == 0, "Hilbert2D surjectivity");
+            seen2d[d_lut] = 1;
+            uint32_t rx1, ry1, rx2, ry2;
+            hilbert2d_d2xy_scalar(bits2d, d_scalar, &rx1, &ry1);
+            hilbert2d_d2xy_lut(bits2d, d_lut, &rx2, &ry2);
+            check_true(rx1 == x && ry1 == y && rx2 == x && ry2 == y, "Hilbert2D decode bijectivity");
+        }
+    }
+
+    /* Hilbert 3D + continuità geometrica (distanza L1 = 1 tra punti consecutivi) */
+    const uint32_t bits3d = 5; /* 32x32x32 = 32768 */
+    const uint32_t dim3d  = 1u << bits3d;
+    const size_t total3d  = (size_t)dim3d * dim3d * dim3d;
+    std::vector<uint8_t> seen3d(total3d, 0);
+    uint32_t prev_x = 0, prev_y = 0, prev_z = 0;
+    for (size_t h = 0; h < total3d; ++h) {
+        uint32_t x1, y1, z1, x2, y2, z2;
+        hilbert3d_d2xyz_scalar(bits3d, (uint64_t)h, &x1, &y1, &z1);
+        hilbert3d_d2xyz_lut(bits3d, (uint64_t)h, &x2, &y2, &z2);
+        check_true(x1 == x2 && y1 == y2 && z1 == z2, "Hilbert3D decode scalar == 512B L1 LUT");
+
+        uint64_t h_sc  = hilbert3d_xyz2d_scalar(bits3d, x1, y1, z1);
+        uint64_t h_lut = hilbert3d_xyz2d_lut(bits3d, x1, y1, z1);
+        check_true(h_sc == h && h_lut == h, "Hilbert3D encode scalar == 512B L1 LUT == h");
+
+        size_t flat = ((size_t)z1 * dim3d + y1) * dim3d + x1;
+        check_true(seen3d[flat] == 0, "Hilbert3D bijectivity unique coordinates");
+        seen3d[flat] = 1;
+
+        if (h > 0) {
+            int dist = std::abs((int)x1 - (int)prev_x)
+                     + std::abs((int)y1 - (int)prev_y)
+                     + std::abs((int)z1 - (int)prev_z);
+            check_true(dist == 1, "Hilbert3D locality: Manhattan step == 1");
+        }
+        prev_x = x1; prev_y = y1; prev_z = z1;
+    }
+    std::cout << "[PASS] Milestone 1 - Bit-for-Bit Bijectivity Morton/Hilbert 2D & 3D (Scalar vs BMI2/L1-LUT)\n";
+}
+
+/* 3. Test Tiling 3D 4x4x4 AVX2 e Benchmark Throughput (GB/s) vs memcpy */
+static void test_folding_tiling_and_benchmark() {
+    const uint32_t bits = 6; /* 64x64x64 = 262,144 float (1 MB) */
+    const uint32_t dim  = 1u << bits;
+    const size_t n      = (size_t)dim * dim * dim;
+
+    nn::MemoryArena arena(16 * 1024 * 1024, 64);
+    auto src         = arena.allocate_span<float>(n, 64);
+    auto folded_sc   = arena.allocate_span<float>(n, 64);
+    auto folded_opt  = arena.allocate_span<float>(n, 64);
+    auto unfolded_sc = arena.allocate_span<float>(n, 64);
+    auto unfolded_opt= arena.allocate_span<float>(n, 64);
+
+    for (size_t i = 0; i < n; ++i) {
+        src[i] = static_cast<float>(i) * 0.25f - 10.0f;
+    }
+
+    /* Morton 3D Fold/Unfold */
+    morton3d_fold_scalar(src.data(), folded_sc.data(), dim);
+    morton3d_fold_bmi2(src.data(), folded_opt.data(), dim);
+    check_true(std::memcmp(folded_sc.data(), folded_opt.data(), n * sizeof(float)) == 0,
+               "Morton3D fold scalar == BMI2 4x4x4 tiled");
+
+    morton3d_unfold_scalar(folded_sc.data(), unfolded_sc.data(), dim);
+    morton3d_unfold_bmi2(folded_opt.data(), unfolded_opt.data(), dim);
+    check_true(std::memcmp(src.data(), unfolded_sc.data(), n * sizeof(float)) == 0,
+               "Morton3D unfold scalar exact recovery");
+    check_true(std::memcmp(src.data(), unfolded_opt.data(), n * sizeof(float)) == 0,
+               "Morton3D unfold BMI2 exact recovery");
+
+    /* Hilbert 3D Fold/Unfold Tiled 4x4x4 AVX2 */
+    hilbert3d_fold_scalar(src.data(), folded_sc.data(), bits);
+    hilbert3d_fold_tiled_avx2(src.data(), folded_opt.data(), bits);
+    check_true(std::memcmp(folded_sc.data(), folded_opt.data(), n * sizeof(float)) == 0,
+               "Hilbert3D fold scalar == 4x4x4 In-Register AVX2 Tiled");
+
+    hilbert3d_unfold_scalar(folded_sc.data(), unfolded_sc.data(), bits);
+    hilbert3d_unfold_tiled_avx2(folded_opt.data(), unfolded_opt.data(), bits);
+    check_true(std::memcmp(src.data(), unfolded_sc.data(), n * sizeof(float)) == 0,
+               "Hilbert3D unfold scalar exact recovery");
+    check_true(std::memcmp(src.data(), unfolded_opt.data(), n * sizeof(float)) == 0,
+               "Hilbert3D unfold 4x4x4 AVX2 Tiled exact recovery");
+
+    /* Benchmark Throughput GB/s contro memcpy e stream_copy_avx2 */
+    const int iters = 40;
+    const double bytes_moved = 2.0 * static_cast<double>(n * sizeof(float)) * iters;
+
+    auto t0 = std::chrono::high_resolution_clock::now();
+    for (int i = 0; i < iters; ++i) {
+        stream_copy_avx2(src.data(), folded_opt.data(), n);
+    }
+    auto t1 = std::chrono::high_resolution_clock::now();
+    for (int i = 0; i < iters; ++i) {
+        morton3d_fold_bmi2(src.data(), folded_opt.data(), dim);
+    }
+    auto t2 = std::chrono::high_resolution_clock::now();
+    for (int i = 0; i < iters; ++i) {
+        hilbert3d_fold_tiled_avx2(src.data(), folded_opt.data(), bits);
+    }
+    auto t3 = std::chrono::high_resolution_clock::now();
+
+    double gbs_memcpy  = (bytes_moved / 1e9) / std::chrono::duration<double>(t1 - t0).count();
+    double gbs_morton  = (bytes_moved / 1e9) / std::chrono::duration<double>(t2 - t1).count();
+    double gbs_hilbert = (bytes_moved / 1e9) / std::chrono::duration<double>(t3 - t2).count();
+
+    std::cout << std::fixed << std::setprecision(2);
+    std::cout << "[PASS] Milestone 1 - 3D Tiling 4x4x4 AVX2 verified | Throughput: "
+              << "StreamCopy=" << gbs_memcpy << " GB/s, "
+              << "Morton3D_BMI2=" << gbs_morton << " GB/s, "
+              << "Hilbert3D_Tiled_AVX2=" << gbs_hilbert << " GB/s\n";
+}
+
+/* 4. Test Milestone 2: Rademacher Zero-Branch, FWHT Radix-8 L1-Blocked, Dot-Product Test, AA^+y = y */
+static void test_implicit_operators_and_nullspace() {
+    const size_t n = 16384; /* > 8192 per testare sia Radix-8 in L1 che gli stage extra-L1 */
+    const size_t m = 4096;  /* Compressione 4x */
+    const uint64_t seed = 0x123456789ABCDEF0ULL;
+
+    nn::MemoryArena arena(32 * 1024 * 1024, 64);
+    std::mt19937 rng(42);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+
+    auto x = arena.allocate_span<float>(n, 64);
+    auto y = arena.allocate_span<float>(m, 64);
+    for (size_t i = 0; i < n; ++i) x[i] = dist(rng);
+    for (size_t i = 0; i < m; ++i) y[i] = dist(rng);
+
+    /* 4.1 Rademacher Flip Scalar vs AVX2 IEEE 754 bit-exact */
+    auto rad_sc  = arena.allocate_span<float>(n, 64);
+    auto rad_avx = arena.allocate_span<float>(n, 64);
+    rademacher_flip_scalar(x.data(), rad_sc.data(), n, seed);
+    rademacher_flip_avx2(x.data(), rad_avx.data(), n, seed);
+    check_true(std::memcmp(rad_sc.data(), rad_avx.data(), n * sizeof(float)) == 0,
+               "Rademacher zero-branch IEEE 754 scalar == AVX2 bit-exact");
+
+    /* Involution property: D(D(x)) == x */
+    rademacher_flip_avx2(rad_avx.data(), rad_sc.data(), n, seed);
+    check_true(std::memcmp(x.data(), rad_sc.data(), n * sizeof(float)) == 0,
+               "Rademacher involution D*D = I bit-exact");
+
+    /* 4.2 FWHT Scalar vs Radix-8 L1-Blocked AVX2 */
+    std::memcpy(rad_sc.data(), x.data(), n * sizeof(float));
+    std::memcpy(rad_avx.data(), x.data(), n * sizeof(float));
+    fwht_inplace_scalar(rad_sc.data(), n);
+    fwht_inplace_radix8_avx2(rad_avx.data(), n);
+    float max_diff_fwht = 0.0f;
+    for (size_t i = 0; i < n; ++i) {
+        max_diff_fwht = std::max(max_diff_fwht, std::fabs(rad_sc[i] - rad_avx[i]));
+    }
+    check_true(max_diff_fwht < 1e-4f, "FWHT Scalar vs Radix-8 L1-Blocked AVX2 equivalence");
+
+    /* 4.3 Dot-Product Test per SRHTOperator: <A x, y> == <x, A^T y> */
+    nn::SRHTOperator srht(n, m, seed, true);
+    auto ax  = arena.allocate_span<float>(m, 64);
+    auto aty = arena.allocate_span<float>(n, 64);
+    srht.forward(x, ax, arena);
+    srht.adjoint(y, aty, arena);
+
+    double dot_lhs = 0.0, dot_rhs = 0.0;
+    for (size_t i = 0; i < m; ++i) dot_lhs += static_cast<double>(ax[i]) * y[i];
+    for (size_t i = 0; i < n; ++i) dot_rhs += static_cast<double>(x[i]) * aty[i];
+    double rel_err_srht = std::fabs(dot_lhs - dot_rhs) / (std::fabs(dot_lhs) + 1e-12);
+    check_true(rel_err_srht < 1e-5, "SRHTOperator Dot-Product Test <Ax, y> == <x, A^T y>");
+
+    /* 4.4 Verifica identità A * A^+ * y == y */
+    auto x_range = arena.allocate_span<float>(n, 64);
+    auto y_rec   = arena.allocate_span<float>(m, 64);
+    srht.pinv(y, x_range, arena);
+    srht.forward(x_range, y_rec, arena);
+    float max_err_pinv = 0.0f;
+    for (size_t i = 0; i < m; ++i) {
+        max_err_pinv = std::max(max_err_pinv, std::fabs(y[i] - y_rec[i]));
+    }
+    check_true(max_err_pinv < 1e-4f, "SRHTOperator Moore-Penrose identity A * A^+ * y == y");
+
+    /* 4.5 Verifica Epilogue Fusion nel Layer di Null-Space & Idempotenza:
+     * P_null(v) = (I - A^+ A) v => P_null(P_null(v)) == P_null(v)
+     * e per x = A^+ y + (I - A^+ A) f_theta(y), vale A * x == y a precisione di macchina! */
+    auto f_y       = arena.allocate_span<float>(n, 64);
+    auto x_fused   = arena.allocate_span<float>(n, 64);
+    auto x_scalar  = arena.allocate_span<float>(n, 64);
+    auto zero_vec  = arena.allocate_span<float>(n, 64);
+    auto p1        = arena.allocate_span<float>(n, 64);
+    auto p2        = arena.allocate_span<float>(n, 64);
+    std::memset(zero_vec.data(), 0, n * sizeof(float));
+    for (size_t i = 0; i < n; ++i) f_y[i] = dist(rng);
+
+    /* Idempotenza del proiettore nel Null-Space: P(P(f_y)) == P(f_y) */
+    srht.compose_range_nullspace(zero_vec, f_y, p1, arena);
+    srht.compose_range_nullspace(zero_vec, p1, p2, arena);
+    float max_err_idem = 0.0f;
+    for (size_t i = 0; i < n; ++i) {
+        max_err_idem = std::max(max_err_idem, std::fabs(p1[i] - p2[i]));
+    }
+    check_true(max_err_idem < 1e-4f, "Null-Space Projector idempotence P^2 == P");
+
+    /* Equivalenza Epilogue Fusion AVX2 vs Scalar e consistenza esatta A * x == y */
+    nn::SRHTOperator srht_scalar(n, m, seed, false);
+    srht_scalar.compose_range_nullspace(x_range, f_y, x_scalar, arena);
+    srht.compose_range_nullspace(x_range, f_y, x_fused, arena);
+
+    float max_err_fused_vs_scalar = 0.0f;
+    for (size_t i = 0; i < n; ++i) {
+        max_err_fused_vs_scalar = std::max(max_err_fused_vs_scalar, std::fabs(x_scalar[i] - x_fused[i]));
+    }
+    check_true(max_err_fused_vs_scalar < 1e-4f, "Epilogue Fusion AVX2 == Scalar Null-Space composition");
+
+    srht.forward(x_fused, y_rec, arena);
+    float max_err_consistency = 0.0f;
+    for (size_t i = 0; i < m; ++i) {
+        max_err_consistency = std::max(max_err_consistency, std::fabs(y[i] - y_rec[i]));
+    }
+    check_true(max_err_consistency < 1e-4f, "Range-Nullspace exact data consistency A * x == y");
+
+    std::cout << std::scientific << std::setprecision(2);
+    std::cout << "[PASS] Milestone 2 - SRHT Dot-Product rel_err=" << rel_err_srht
+              << ", ||AA^+y - y||_inf=" << max_err_pinv
+              << ", ||Ax_recon - y||_inf=" << max_err_consistency << "\n";
+}
+
+/* 5. Test Trasformata di Radon Discreta Fixed-Point Q16.16 (Dot-Product Test & CG pinv) */
+static void test_radon_q16_16() {
+    const size_t img_dim    = 16;
+    const size_t num_angles = 8;
+    const size_t num_rays   = 16;
+    nn::RadonOperator radon(img_dim, num_angles, num_rays, 80);
+
+    const size_t n = radon.domain_dim();
+    const size_t m = radon.range_dim();
+    nn::MemoryArena arena(4 * 1024 * 1024, 64);
+
+    std::mt19937 rng(1337);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+    auto x   = arena.allocate_span<float>(n, 64);
+    auto y   = arena.allocate_span<float>(m, 64);
+    auto ax  = arena.allocate_span<float>(m, 64);
+    auto aty = arena.allocate_span<float>(n, 64);
+    for (size_t i = 0; i < n; ++i) x[i] = dist(rng);
+    for (size_t i = 0; i < m; ++i) y[i] = dist(rng);
+
+    radon.forward(x, ax, arena);
+    radon.adjoint(y, aty, arena);
+
+    double dot_lhs = 0.0, dot_rhs = 0.0;
+    for (size_t i = 0; i < m; ++i) dot_lhs += static_cast<double>(ax[i]) * y[i];
+    for (size_t i = 0; i < n; ++i) dot_rhs += static_cast<double>(x[i]) * aty[i];
+    double rel_err = std::fabs(dot_lhs - dot_rhs) / (std::fabs(dot_lhs) + 1e-12);
+    check_true(rel_err < 1e-5, "Radon Q16.16 Dot-Product Test <Ax, y> == <x, A^T y>");
+
+    /* Verifica A * A^+ * y_feasible == y_feasible tramite micro-solver Conjugate Gradient */
+    auto x_pinv = arena.allocate_span<float>(n, 64);
+    auto ax_rec = arena.allocate_span<float>(m, 64);
+    radon.pinv(ax, x_pinv, arena);
+    radon.forward(x_pinv, ax_rec, arena);
+
+    float num = 0.0f, den = 0.0f;
+    for (size_t i = 0; i < m; ++i) {
+        float diff = ax[i] - ax_rec[i];
+        num += diff * diff;
+        den += ax[i] * ax[i];
+    }
+    float rel_pinv = std::sqrt(num / (den + 1e-12f));
+    check_true(rel_pinv < 1e-2f, "Radon Q16.16 CG pseudo-inverse A * A^+ * y == y");
+
+    std::cout << "[PASS] Milestone 2 - Radon Q16.16 Fixed-Point Dot-Product rel_err=" << rel_err
+              << ", CG pinv rel_err=" << rel_pinv << "\n";
+}
+
+/* 6. Test End-to-End Decoder Generativo Vincolato con NeuralNetwork C++20 */
+static void test_end_to_end_range_nullspace_decoder() {
+    const size_t n = 64;
+    const size_t m = 16;
+    nn::MemoryArena arena(1024 * 1024, 64);
+    nn::SRHTOperator op(n, m, 0xABCDEF0123456789ULL, true);
+
+    nn::NeuralNetwork prior_net;
+    prior_net.add_layer(m, 32, nn::Activation::GELU);
+    prior_net.add_layer(32, n, nn::Activation::Tanh);
+
+    nn::RangeNullspaceDecoder decoder(op, prior_net);
+
+    auto x_true  = arena.allocate_span<float>(n, 64);
+    auto y_meas  = arena.allocate_span<float>(m, 64);
+    auto x_recon = arena.allocate_span<float>(n, 64);
+    auto y_check = arena.allocate_span<float>(m, 64);
+
+    for (size_t i = 0; i < n; ++i) {
+        x_true[i] = std::sin(static_cast<float>(i) * 0.1f);
+    }
+    op.forward(x_true, y_meas, arena);
+    decoder.reconstruct(y_meas, x_recon, arena);
+    op.forward(x_recon, y_check, arena);
+
+    float max_err = 0.0f;
+    for (size_t i = 0; i < m; ++i) {
+        max_err = std::max(max_err, std::fabs(y_meas[i] - y_check[i]));
+    }
+    check_true(max_err < 1e-5f, "End-to-End RangeNullspaceDecoder exact measurement consistency Ax == y");
+    std::cout << "[PASS] End-to-End RangeNullspaceDecoder (x = A^+y + (I - A^+A)f_theta(y)) ||Ax - y||_inf="
+              << max_err << "\n";
+}
+
+int main() {
+    std::cout << "====================================================================\n";
+    std::cout << "  HYPERURANION SCIENTIFIC & NEURAL ENGINE - QA VERIFICATION SUITE   \n";
+    std::cout << "====================================================================\n";
+    test_memory_arena();
+    test_space_filling_bijectivity();
+    test_folding_tiling_and_benchmark();
+    test_implicit_operators_and_nullspace();
+    test_radon_q16_16();
+    test_end_to_end_range_nullspace_decoder();
+    std::cout << "====================================================================\n";
+    std::cout << "  TUTTI I TEST INVARIANTI E BENCHMARK SUPERATI CON SUCCESSO!        \n";
+    std::cout << "====================================================================\n";
+    return 0;
+}

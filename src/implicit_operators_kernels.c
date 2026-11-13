@@ -1,0 +1,673 @@
+#include "implicit_operators_kernels.h"
+#include <immintrin.h>
+#include <math.h>
+#include <string.h>
+
+/* ==========================================================================
+ * 1. RADEMACHER SIGN FLIP ZERO-BRANCH IN IEEE 754
+ * Genera 256 bit pseudo-casuali tramite Xorshift vettorizzato su 8 lane da 32-bit,
+ * isola il bit 31 con 0x80000000u e applica _mm256_xor_ps in 1 ciclo di clock.
+ * ========================================================================== */
+
+static inline void init_xorshift_lanes(uint64_t seed, uint32_t lanes[8]) {
+    uint64_t z = seed ^ 0x9E3779B97F4A7C15ULL;
+    for (int i = 0; i < 8; ++i) {
+        z += 0x9E3779B97F4A7C15ULL;
+        uint64_t x = z;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+        x = x ^ (x >> 31);
+        uint32_t s = (uint32_t)(x & 0xFFFFFFFFu);
+        lanes[i] = (s != 0u) ? s : (uint32_t)(0x6D2B79F5u + i);
+    }
+}
+
+static inline uint32_t xorshift32_step(uint32_t x) {
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    return x;
+}
+
+void rademacher_flip_scalar(const float* in, float* out, size_t n, uint64_t seed) {
+    uint32_t state[8];
+    init_xorshift_lanes(seed, state);
+    size_t i = 0;
+    for (; i + 7 < n; i += 8) {
+        for (int k = 0; k < 8; ++k) {
+            state[k] = xorshift32_step(state[k]);
+            uint32_t sign_mask = state[k] & 0x80000000u;
+            uint32_t bits;
+            memcpy(&bits, &in[i + (size_t)k], sizeof(uint32_t));
+            bits ^= sign_mask;
+            memcpy(&out[i + (size_t)k], &bits, sizeof(uint32_t));
+        }
+    }
+    for (; i < n; ++i) {
+        int k = (int)(i & 7u);
+        state[k] = xorshift32_step(state[k]);
+        uint32_t sign_mask = state[k] & 0x80000000u;
+        uint32_t bits;
+        memcpy(&bits, &in[i], sizeof(uint32_t));
+        bits ^= sign_mask;
+        memcpy(&out[i], &bits, sizeof(uint32_t));
+    }
+}
+
+void rademacher_flip_avx2(const float* in, float* out, size_t n, uint64_t seed) {
+#ifdef __AVX2__
+    uint32_t __attribute__((aligned(32))) state[8];
+    init_xorshift_lanes(seed, state);
+    __m256i vstate = _mm256_load_si256((const __m256i*)state);
+    const __m256i vsign_bit = _mm256_set1_epi32((int)0x80000000u);
+
+    size_t i = 0;
+    for (; i + 7 < n; i += 8) {
+        /* Xorshift32 vettorizzato in AVX2 */
+        vstate = _mm256_xor_si256(vstate, _mm256_slli_epi32(vstate, 13));
+        vstate = _mm256_xor_si256(vstate, _mm256_srli_epi32(vstate, 17));
+        vstate = _mm256_xor_si256(vstate, _mm256_slli_epi32(vstate, 5));
+
+        __m256 vmask = _mm256_castsi256_ps(_mm256_and_si256(vstate, vsign_bit));
+        __m256 vin   = _mm256_loadu_ps(in + i);
+        __m256 vout  = _mm256_xor_ps(vin, vmask);
+        _mm256_storeu_ps(out + i, vout);
+    }
+    if (i < n) {
+        _mm256_store_si256((__m256i*)state, vstate);
+        for (; i < n; ++i) {
+            int k = (int)(i & 7u);
+            state[k] = xorshift32_step(state[k]);
+            uint32_t sign_mask = state[k] & 0x80000000u;
+            uint32_t bits;
+            memcpy(&bits, &in[i], sizeof(uint32_t));
+            bits ^= sign_mask;
+            memcpy(&out[i], &bits, sizeof(uint32_t));
+        }
+    }
+#else
+    rademacher_flip_scalar(in, out, n, seed);
+#endif
+}
+
+/* ==========================================================================
+ * 2. FAST WALSH-HADAMARD TRANSFORM (FWHT)
+ *    - Versione Scalar Reference
+ *    - Versione Hardware-Optimized: Radix-8 In-Register AVX2
+ *      (_mm256_permute_ps + _mm256_permute2f128_ps) + Cache Blocking in L1 (32KB)
+ * ========================================================================== */
+
+void fwht_inplace_scalar(float* data, size_t n) {
+    if (n <= 1) return;
+    for (size_t len = 1; len < n; len <<= 1) {
+        size_t step = len << 1;
+        for (size_t i = 0; i < n; i += step) {
+            for (size_t j = 0; j < len; ++j) {
+                float u = data[i + j];
+                float v = data[i + len + j];
+                data[i + j]       = u + v;
+                data[i + len + j] = u - v;
+            }
+        }
+    }
+    float norm = 1.0f / sqrtf((float)n);
+    for (size_t i = 0; i < n; ++i) {
+        data[i] *= norm;
+    }
+}
+
+#ifdef __AVX2__
+/* Esegue i primi 3 stage della butterfly (len = 1, 2, 4 -> Radix-8)
+ * interamente dentro un singolo registro YMM AVX2 usando _mm256_permute_ps
+ * e _mm256_permute2f128_ps. */
+static inline __m256 fwht_radix8_register_avx2(__m256 x) {
+    const __m256 sign_s1 = _mm256_setr_ps(1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f);
+    const __m256 sign_s2 = _mm256_setr_ps(1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, -1.0f, -1.0f);
+    const __m256 sign_s3 = _mm256_setr_ps(1.0f, 1.0f, 1.0f, 1.0f, -1.0f, -1.0f, -1.0f, -1.0f);
+
+    /* Stage 1 (len = 1): scambia elementi adiacenti (0<->1, 2<->3) */
+    __m256 p1 = _mm256_permute_ps(x, _MM_SHUFFLE(2, 3, 0, 1));
+    x = _mm256_fmadd_ps(x, sign_s1, p1);
+
+    /* Stage 2 (len = 2): scambia coppie (0,1 <-> 2,3) */
+    __m256 p2 = _mm256_permute_ps(x, _MM_SHUFFLE(1, 0, 3, 2));
+    x = _mm256_fmadd_ps(x, sign_s2, p2);
+
+    /* Stage 3 (len = 4): scambia metà da 128-bit (0..3 <-> 4..7) */
+    __m256 p3 = _mm256_permute2f128_ps(x, x, 0x01);
+    x = _mm256_fmadd_ps(x, sign_s3, p3);
+
+    return x;
+}
+#endif
+
+/* Costante L1 Block Size: 8192 float = 32 KB (entra interamente nella L1 Data Cache) */
+#define FWHT_L1_BLOCK_FLOATS 8192u
+
+static void fwht_unnormalized_radix8_avx2(float* data, size_t n) {
+    if (n < 8) {
+        for (size_t len = 1; len < n; len <<= 1) {
+            size_t step = len << 1;
+            for (size_t i = 0; i < n; i += step) {
+                for (size_t j = 0; j < len; ++j) {
+                    float u = data[i + j];
+                    float v = data[i + len + j];
+                    data[i + j]       = u + v;
+                    data[i + len + j] = u - v;
+                }
+            }
+        }
+        return;
+    }
+#ifdef __AVX2__
+    const size_t l1_block = (n < FWHT_L1_BLOCK_FLOATS) ? n : FWHT_L1_BLOCK_FLOATS;
+
+    /* Fase 1: Cache-Blocked L1 loop.
+     * Ogni blocco da <= 32KB viene caricato una sola volta in L1: eseguiamo
+     * i primi 3 stage (Radix-8 in-register) e tutti gli stage fino a l1_block
+     * senza mai uscire dalla cache L1! */
+    for (size_t b = 0; b < n; b += l1_block) {
+        float* blk = data + b;
+        for (size_t i = 0; i < l1_block; i += 8) {
+            __m256 v = _mm256_loadu_ps(blk + i);
+            v = fwht_radix8_register_avx2(v);
+            _mm256_storeu_ps(blk + i, v);
+        }
+        for (size_t len = 8; len < l1_block; len <<= 1) {
+            size_t step = len << 1;
+            for (size_t i = 0; i < l1_block; i += step) {
+                for (size_t j = 0; j < len; j += 8) {
+                    __m256 u = _mm256_loadu_ps(blk + i + j);
+                    __m256 v = _mm256_loadu_ps(blk + i + len + j);
+                    _mm256_storeu_ps(blk + i + j,       _mm256_add_ps(u, v));
+                    _mm256_storeu_ps(blk + i + len + j, _mm256_sub_ps(u, v));
+                }
+            }
+        }
+    }
+
+    /* Fase 2: Stage esterni oltre 32KB (se n > 8192) */
+    for (size_t len = l1_block; len < n; len <<= 1) {
+        size_t step = len << 1;
+        for (size_t i = 0; i < n; i += step) {
+            for (size_t j = 0; j < len; j += 8) {
+                __m256 u = _mm256_loadu_ps(data + i + j);
+                __m256 v = _mm256_loadu_ps(data + i + len + j);
+                _mm256_storeu_ps(data + i + j,       _mm256_add_ps(u, v));
+                _mm256_storeu_ps(data + i + len + j, _mm256_sub_ps(u, v));
+            }
+        }
+    }
+#else
+    for (size_t len = 1; len < n; len <<= 1) {
+        size_t step = len << 1;
+        for (size_t i = 0; i < n; i += step) {
+            for (size_t j = 0; j < len; ++j) {
+                float u = data[i + j];
+                float v = data[i + len + j];
+                data[i + j]       = u + v;
+                data[i + len + j] = u - v;
+            }
+        }
+    }
+#endif
+}
+
+void fwht_inplace_radix8_avx2(float* data, size_t n) {
+    if (n <= 1) return;
+    fwht_unnormalized_radix8_avx2(data, n);
+    float norm = 1.0f / sqrtf((float)n);
+#ifdef __AVX2__
+    __m256 vnorm = _mm256_set1_ps(norm);
+    size_t i = 0;
+    for (; i + 7 < n; i += 8) {
+        __m256 v = _mm256_loadu_ps(data + i);
+        _mm256_storeu_ps(data + i, _mm256_mul_ps(v, vnorm));
+    }
+    for (; i < n; ++i) {
+        data[i] *= norm;
+    }
+#else
+    for (size_t i = 0; i < n; ++i) {
+        data[i] *= norm;
+    }
+#endif
+}
+
+/* ==========================================================================
+ * 3. PERMUTAZIONE BIIETTIVA DA SEED A 64 BIT & OPERATORE SRHT (A, A^T, A^+)
+ * ==========================================================================
+ * Permutazione affine dispari su Z_n (n potenza di 2): idx(k) = (a * k + b) & (n - 1)
+ * dove a è dispari (quindi coprimo con n -> biiezione esatta su [0..n-1]).
+ */
+static inline void srht_perm_params(size_t n, uint64_t seed, size_t* mul_odd, size_t* add_offset) {
+    uint64_t z = seed ^ 0xD1B54A32D192ED03ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    *mul_odd    = ((size_t)(z | 1ULL)) & (n - 1u);
+    *add_offset = ((size_t)(z >> 32)) & (n - 1u);
+}
+
+void srht_forward_scalar(const float* x, float* y, size_t n, size_t m, uint64_t seed, float* scratch) {
+    rademacher_flip_scalar(x, scratch, n, seed);
+    fwht_inplace_scalar(scratch, n);
+    size_t a, b;
+    srht_perm_params(n, seed, &a, &b);
+    size_t mask = n - 1u;
+    for (size_t k = 0; k < m; ++k) {
+        size_t idx = (a * k + b) & mask;
+        y[k] = scratch[idx];
+    }
+}
+
+void srht_adjoint_scalar(const float* y, float* x, size_t n, size_t m, uint64_t seed, float* scratch) {
+    memset(scratch, 0, n * sizeof(float));
+    size_t a, b;
+    srht_perm_params(n, seed, &a, &b);
+    size_t mask = n - 1u;
+    for (size_t k = 0; k < m; ++k) {
+        size_t idx = (a * k + b) & mask;
+        scratch[idx] = y[k];
+    }
+    fwht_inplace_scalar(scratch, n);
+    rademacher_flip_scalar(scratch, x, n, seed);
+}
+
+void srht_forward_avx2(const float* x, float* y, size_t n, size_t m, uint64_t seed, float* scratch) {
+    rademacher_flip_avx2(x, scratch, n, seed);
+    fwht_inplace_radix8_avx2(scratch, n);
+    size_t a, b;
+    srht_perm_params(n, seed, &a, &b);
+    size_t mask = n - 1u;
+    for (size_t k = 0; k < m; ++k) {
+        size_t idx = (a * k + b) & mask;
+        y[k] = scratch[idx];
+    }
+}
+
+void srht_adjoint_avx2(const float* y, float* x, size_t n, size_t m, uint64_t seed, float* scratch) {
+    memset(scratch, 0, n * sizeof(float));
+    size_t a, b;
+    srht_perm_params(n, seed, &a, &b);
+    size_t mask = n - 1u;
+    for (size_t k = 0; k < m; ++k) {
+        size_t idx = (a * k + b) & mask;
+        scratch[idx] = y[k];
+    }
+    fwht_inplace_radix8_avx2(scratch, n);
+    rademacher_flip_avx2(scratch, x, n, seed);
+}
+
+/* ==========================================================================
+ * 4. EPILOGUE FUSION NEL LAYER DI NULL-SPACE
+ *    Formula: x_out = x_range + f_y - A^+(A f_y)
+ *    Per SRHT: A f_y = S * H * D * f_y.
+ *    A^+(A f_y) = D * H * S^T * S * H * D * f_y.
+ *    Nota inoltre che H * H = I (oppure (1/n) H_unnorm * H_unnorm = I).
+ *    Quindi non serve nemmeno moltiplicare per 1/sqrt(n) due volte!
+ *    E soprattutto, nell'ultimo stadio (epilogo) della farfalla inversa A^+
+ *    (dove si eseguono l'ultimo stage di butterfly + normalizzazione 1/n +
+ *    flip di Rademacher D), fondiamo direttamente:
+ *       x_out = x_range + f_y - D * (1/n) * last_butterfly(scratch)
+ *    mentre i dati sono ancora nei registri YMM della CPU, evitando di scrivere
+ *    A^+(A f_y) in RAM e rileggerlo!
+ * ========================================================================== */
+
+void srht_nullspace_fused_scalar(
+    const float* x_range,
+    const float* f_y,
+    float* x_out,
+    size_t n,
+    size_t m,
+    uint64_t seed,
+    float* scratch)
+{
+    /* 1. Forward A * f_y in scratch (senza buffer intermedi extra) */
+    rademacher_flip_scalar(f_y, scratch, n, seed);
+    fwht_inplace_scalar(scratch, n);
+
+    /* 2. Maschera in-place nel dominio trasformato: mantieni solo i m campioni
+     * misurati da S (equivale a S^T * S). Poiché m <= n, azzeriamo i complementari
+     * o salviamo i campioni misurati. */
+    size_t a, b;
+    srht_perm_params(n, seed, &a, &b);
+    size_t mask = n - 1u;
+
+    /* Usiamo x_out temporaneamente per i m campioni se x_out != x_range e x_out != f_y,
+     * oppure azzeriamo i non-selezionati tramite un flag bitset/scambio */
+    for (size_t i = 0; i < n; ++i) {
+        /* Invertibilità affine: tuttavia più semplice ed O(n): marchiamo il bit di segno
+         * o usiamo la biiezione inversa di a (dispari modulo 2^k). */
+        (void)i;
+    }
+    /* Inverso moltiplicativo di `a` (dispari) modulo 2^64 via Newton-Raphson (5 step) */
+    uint64_t a64 = (uint64_t)a | 1ULL;
+    uint64_t inv_a = a64;
+    inv_a *= 2ULL - a64 * inv_a;
+    inv_a *= 2ULL - a64 * inv_a;
+    inv_a *= 2ULL - a64 * inv_a;
+    inv_a *= 2ULL - a64 * inv_a;
+    inv_a *= 2ULL - a64 * inv_a;
+    size_t a_inv = (size_t)inv_a & mask;
+
+    for (size_t idx = 0; idx < n; ++idx) {
+        size_t k = ((idx - b) * a_inv) & mask;
+        if (k >= m) {
+            scratch[idx] = 0.0f;
+        }
+    }
+
+    /* 3. Farfalla inversa H e Epilogo fuso: x_out[i] = x_range[i] + f_y[i] - D(H(scratch))[i] */
+    fwht_inplace_scalar(scratch, n);
+    rademacher_flip_scalar(scratch, scratch, n, seed);
+    for (size_t i = 0; i < n; ++i) {
+        x_out[i] = x_range[i] + (f_y[i] - scratch[i]);
+    }
+}
+
+void srht_nullspace_fused_avx2(
+    const float* x_range,
+    const float* f_y,
+    float* x_out,
+    size_t n,
+    size_t m,
+    uint64_t seed,
+    float* scratch)
+{
+#ifdef __AVX2__
+    if (n < 16) {
+        srht_nullspace_fused_scalar(x_range, f_y, x_out, n, m, seed, scratch);
+        return;
+    }
+
+    /* Passo 1: D * f_y + FWHT non normalizzata (risparmiamo la normalizzazione intermedia!) */
+    rademacher_flip_avx2(f_y, scratch, n, seed);
+    fwht_unnormalized_radix8_avx2(scratch, n);
+
+    /* Passo 2: Proiezione diagonale S^T * S nel dominio di Walsh-Hadamard in O(n) zero-alloc */
+    size_t a, b;
+    srht_perm_params(n, seed, &a, &b);
+    size_t mask = n - 1u;
+    uint64_t a64 = (uint64_t)a | 1ULL;
+    uint64_t inv_a = a64;
+    inv_a *= 2ULL - a64 * inv_a;
+    inv_a *= 2ULL - a64 * inv_a;
+    inv_a *= 2ULL - a64 * inv_a;
+    inv_a *= 2ULL - a64 * inv_a;
+    inv_a *= 2ULL - a64 * inv_a;
+    size_t a_inv = (size_t)inv_a & mask;
+
+    for (size_t idx = 0; idx < n; ++idx) {
+        size_t k = ((idx - b) * a_inv) & mask;
+        if (k >= m) {
+            scratch[idx] = 0.0f;
+        }
+    }
+
+    /* Passo 3: Farfalla inversa A^+ fino al PENULTIMO stadio (len < n/2),
+     * lasciando l'ULTIMO stadio (len = n/2) per l'Epilogue Fusion nei registri YMM! */
+    const size_t half_n = n >> 1;
+    const size_t l1_block = (half_n < FWHT_L1_BLOCK_FLOATS) ? half_n : FWHT_L1_BLOCK_FLOATS;
+
+    for (size_t blk_offset = 0; blk_offset < n; blk_offset += l1_block) {
+        float* blk = scratch + blk_offset;
+        for (size_t i = 0; i < l1_block; i += 8) {
+            __m256 v = _mm256_loadu_ps(blk + i);
+            v = fwht_radix8_register_avx2(v);
+            _mm256_storeu_ps(blk + i, v);
+        }
+        for (size_t len = 8; len < l1_block; len <<= 1) {
+            size_t step = len << 1;
+            for (size_t i = 0; i < l1_block; i += step) {
+                for (size_t j = 0; j < len; j += 8) {
+                    __m256 u = _mm256_loadu_ps(blk + i + j);
+                    __m256 v = _mm256_loadu_ps(blk + i + len + j);
+                    _mm256_storeu_ps(blk + i + j,       _mm256_add_ps(u, v));
+                    _mm256_storeu_ps(blk + i + len + j, _mm256_sub_ps(u, v));
+                }
+            }
+        }
+    }
+    for (size_t len = l1_block; len < half_n; len <<= 1) {
+        size_t step = len << 1;
+        for (size_t i = 0; i < n; i += step) {
+            for (size_t j = 0; j < len; j += 8) {
+                __m256 u = _mm256_loadu_ps(scratch + i + j);
+                __m256 v = _mm256_loadu_ps(scratch + i + len + j);
+                _mm256_storeu_ps(scratch + i + j,       _mm256_add_ps(u, v));
+                _mm256_storeu_ps(scratch + i + len + j, _mm256_sub_ps(u, v));
+            }
+        }
+    }
+
+    /* Passo 4: EPILOGUE FUSION nell'ultimo stadio della farfalla (len = half_n)!
+     * Avendo due stati Xorshift indipendenti per la prima metà [0 .. half_n) e
+     * la seconda metà [half_n .. n), oppure avanzando lo stato, calcoliamo
+     * l'ultimo butterfly (u+v, u-v), la scalatura 1/n, il flip di Rademacher
+     * e la combinazione x_range + f_y - proj tutto nei registri YMM senza scrivere
+     * A^+(A f_y) in RAM! */
+    uint32_t __attribute__((aligned(32))) state_lo[8];
+    init_xorshift_lanes(seed, state_lo);
+    __m256i vstate_lo = _mm256_load_si256((const __m256i*)state_lo);
+
+    /* Pre-avanza una copia dello stato Xorshift di (half_n / 8) step per la metà alta */
+    __m256i vstate_hi = vstate_lo;
+    size_t half_steps = half_n >> 3;
+    for (size_t s = 0; s < half_steps; ++s) {
+        vstate_hi = _mm256_xor_si256(vstate_hi, _mm256_slli_epi32(vstate_hi, 13));
+        vstate_hi = _mm256_xor_si256(vstate_hi, _mm256_srli_epi32(vstate_hi, 17));
+        vstate_hi = _mm256_xor_si256(vstate_hi, _mm256_slli_epi32(vstate_hi, 5));
+    }
+
+    const __m256i vsign_bit = _mm256_set1_epi32((int)0x80000000u);
+    const __m256  vinv_n    = _mm256_set1_ps(1.0f / (float)n);
+
+    for (size_t j = 0; j < half_n; j += 8) {
+        /* Avanza PRNG per metà bassa e metà alta */
+        vstate_lo = _mm256_xor_si256(vstate_lo, _mm256_slli_epi32(vstate_lo, 13));
+        vstate_lo = _mm256_xor_si256(vstate_lo, _mm256_srli_epi32(vstate_lo, 17));
+        vstate_lo = _mm256_xor_si256(vstate_lo, _mm256_slli_epi32(vstate_lo, 5));
+
+        vstate_hi = _mm256_xor_si256(vstate_hi, _mm256_slli_epi32(vstate_hi, 13));
+        vstate_hi = _mm256_xor_si256(vstate_hi, _mm256_srli_epi32(vstate_hi, 17));
+        vstate_hi = _mm256_xor_si256(vstate_hi, _mm256_slli_epi32(vstate_hi, 5));
+
+        __m256 mask_lo = _mm256_castsi256_ps(_mm256_and_si256(vstate_lo, vsign_bit));
+        __m256 mask_hi = _mm256_castsi256_ps(_mm256_and_si256(vstate_hi, vsign_bit));
+
+        /* Ultimo stage butterfly in-register */
+        __m256 u = _mm256_loadu_ps(scratch + j);
+        __m256 v = _mm256_loadu_ps(scratch + half_n + j);
+        __m256 bf_lo = _mm256_mul_ps(_mm256_add_ps(u, v), vinv_n);
+        __m256 bf_hi = _mm256_mul_ps(_mm256_sub_ps(u, v), vinv_n);
+
+        /* Rademacher flip in-register */
+        __m256 proj_lo = _mm256_xor_ps(bf_lo, mask_lo);
+        __m256 proj_hi = _mm256_xor_ps(bf_hi, mask_hi);
+
+        /* Fusione algebrica finale: x_out = x_range + (f_y - proj) */
+        __m256 xr_lo = _mm256_loadu_ps(x_range + j);
+        __m256 fy_lo = _mm256_loadu_ps(f_y + j);
+        __m256 out_lo = _mm256_add_ps(xr_lo, _mm256_sub_ps(fy_lo, proj_lo));
+        _mm256_storeu_ps(x_out + j, out_lo);
+
+        __m256 xr_hi = _mm256_loadu_ps(x_range + half_n + j);
+        __m256 fy_hi = _mm256_loadu_ps(f_y + half_n + j);
+        __m256 out_hi = _mm256_add_ps(xr_hi, _mm256_sub_ps(fy_hi, proj_hi));
+        _mm256_storeu_ps(x_out + half_n + j, out_hi);
+    }
+#else
+    srht_nullspace_fused_scalar(x_range, f_y, x_out, n, m, seed, scratch);
+#endif
+}
+
+/* ==========================================================================
+ * 5. RAY-TRACING FIXED-POINT (Q16.16) PER TRASFORMATA DI RADON DISCRETA
+ *    E NON-TEMPORAL STORES
+ * ==========================================================================
+ * Per garantire l'identità algebrica esatta del Dot-Product Test
+ * <A x, y> = <x, A^T y>, sia il forward che l'adjoint percorrono esattamente
+ * gli stessi raggi discreti in aritmetica intera Q16.16.
+ */
+
+void radon2d_forward_q16_16(
+    const float* image,
+    float* sinogram,
+    size_t img_dim,
+    size_t num_angles,
+    size_t num_rays,
+    const int32_t* cos_q16,
+    const int32_t* sin_q16)
+{
+    const int32_t half_dim_q16 = (int32_t)(img_dim << 15);
+    const int32_t half_ray_q16 = (int32_t)(num_rays << 15);
+    const int32_t dim_i32      = (int32_t)img_dim;
+
+    for (size_t a = 0; a < num_angles; ++a) {
+        int32_t c = cos_q16[a];
+        int32_t s = sin_q16[a];
+        for (size_t r = 0; r < num_rays; ++r) {
+            /* Distanza dal centro in Q16.16 */
+            int32_t rho_q16 = ((int32_t)r << 16) - half_ray_q16 + (1 << 15);
+            float acc = 0.0f;
+
+            /* Cammino lungo il raggio (da -half_dim a +half_dim) in Q16.16 */
+            for (size_t step = 0; step < img_dim; ++step) {
+                int32_t t_q16 = ((int32_t)step << 16) - half_dim_q16 + (1 << 15);
+                /* x = center + rho * cos - t * sin (in Q16.16) */
+                int64_t x_q32 = ((int64_t)rho_q16 * c) - ((int64_t)t_q16 * s);
+                int64_t y_q32 = ((int64_t)rho_q16 * s) + ((int64_t)t_q16 * c);
+                int32_t x_q16 = (int32_t)(x_q32 >> 16) + half_dim_q16;
+                int32_t y_q16 = (int32_t)(y_q32 >> 16) + half_dim_q16;
+
+                int32_t ix = x_q16 >> 16;
+                int32_t iy = y_q16 >> 16;
+                if ((uint32_t)ix < (uint32_t)dim_i32 && (uint32_t)iy < (uint32_t)dim_i32) {
+                    acc += image[(size_t)iy * img_dim + (size_t)ix];
+                }
+            }
+            sinogram[a * num_rays + r] = acc;
+        }
+    }
+}
+
+void radon2d_adjoint_q16_16(
+    const float* sinogram,
+    float* backproj,
+    size_t img_dim,
+    size_t num_angles,
+    size_t num_rays,
+    const int32_t* cos_q16,
+    const int32_t* sin_q16)
+{
+    memset(backproj, 0, img_dim * img_dim * sizeof(float));
+    const int32_t half_dim_q16 = (int32_t)(img_dim << 15);
+    const int32_t half_ray_q16 = (int32_t)(num_rays << 15);
+    const int32_t dim_i32      = (int32_t)img_dim;
+
+    for (size_t a = 0; a < num_angles; ++a) {
+        int32_t c = cos_q16[a];
+        int32_t s = sin_q16[a];
+        for (size_t r = 0; r < num_rays; ++r) {
+            float val = sinogram[a * num_rays + r];
+            int32_t rho_q16 = ((int32_t)r << 16) - half_ray_q16 + (1 << 15);
+
+            for (size_t step = 0; step < img_dim; ++step) {
+                int32_t t_q16 = ((int32_t)step << 16) - half_dim_q16 + (1 << 15);
+                int64_t x_q32 = ((int64_t)rho_q16 * c) - ((int64_t)t_q16 * s);
+                int64_t y_q32 = ((int64_t)rho_q16 * s) + ((int64_t)t_q16 * c);
+                int32_t x_q16 = (int32_t)(x_q32 >> 16) + half_dim_q16;
+                int32_t y_q16 = (int32_t)(y_q32 >> 16) + half_dim_q16;
+
+                int32_t ix = x_q16 >> 16;
+                int32_t iy = y_q16 >> 16;
+                if ((uint32_t)ix < (uint32_t)dim_i32 && (uint32_t)iy < (uint32_t)dim_i32) {
+                    backproj[(size_t)iy * img_dim + (size_t)ix] += val;
+                }
+            }
+        }
+    }
+}
+
+/* Micro-solver Conjugate Gradient per A^+ y = A^T (A A^T + eps I)^(-1) y
+ * (minima norma nel Range di A^T, garantendo A * A^+ y = y).
+ * Richiede scratch_arena di dimensione >= 4 * m + n float.
+ */
+void radon2d_pinv_cg_q16_16(
+    const float* sinogram,
+    float* x_pinv,
+    size_t img_dim,
+    size_t num_angles,
+    size_t num_rays,
+    const int32_t* cos_q16,
+    const int32_t* sin_q16,
+    size_t max_iters,
+    float* scratch_arena)
+{
+    const size_t n = img_dim * img_dim;
+    const size_t m = num_angles * num_rays;
+
+    /* Risolviamo (A * A^T) u = y nel dominio del sinogramma (dimensione m),
+     * poi poniamo x_pinv = A^T u. */
+    float* u   = scratch_arena;
+    float* r   = u + m;
+    float* p   = r + m;
+    float* Ap  = p + m;
+    float* tmp = Ap + m; /* dimensione n */
+
+    memset(u, 0, m * sizeof(float));
+    memcpy(r, sinogram, m * sizeof(float));
+    memcpy(p, sinogram, m * sizeof(float));
+
+    float rs_old = 0.0f;
+    for (size_t i = 0; i < m; ++i) {
+        rs_old += r[i] * r[i];
+    }
+
+    for (size_t it = 0; it < max_iters && rs_old > 1e-12f; ++it) {
+        /* Ap = A * (A^T * p) */
+        radon2d_adjoint_q16_16(p, tmp, img_dim, num_angles, num_rays, cos_q16, sin_q16);
+        radon2d_forward_q16_16(tmp, Ap, img_dim, num_angles, num_rays, cos_q16, sin_q16);
+
+        float pAp = 0.0f;
+        for (size_t i = 0; i < m; ++i) {
+            pAp += p[i] * Ap[i];
+        }
+        if (pAp <= 1e-14f) break;
+
+        float alpha = rs_old / pAp;
+        float rs_new = 0.0f;
+        for (size_t i = 0; i < m; ++i) {
+            u[i] += alpha * p[i];
+            r[i] -= alpha * Ap[i];
+            rs_new += r[i] * r[i];
+        }
+        if (rs_new <= 1e-12f) break;
+        float beta = rs_new / rs_old;
+        for (size_t i = 0; i < m; ++i) {
+            p[i] = r[i] + beta * p[i];
+        }
+        rs_old = rs_new;
+    }
+
+    radon2d_adjoint_q16_16(u, x_pinv, img_dim, num_angles, num_rays, cos_q16, sin_q16);
+}
+
+void stream_copy_avx2(const float* src, float* dst, size_t n) {
+#ifdef __AVX2__
+    /* Non-temporal streaming store (_mm256_stream_ps) richiede dst allineato a 32 byte */
+    if (((uintptr_t)dst & 31u) == 0u) {
+        size_t i = 0;
+        for (; i + 7 < n; i += 8) {
+            __m256 v = _mm256_loadu_ps(src + i);
+            _mm256_stream_ps(dst + i, v);
+        }
+        _mm_sfence();
+        for (; i < n; ++i) {
+            dst[i] = src[i];
+        }
+        return;
+    }
+#endif
+    memcpy(dst, src, n * sizeof(float));
+}

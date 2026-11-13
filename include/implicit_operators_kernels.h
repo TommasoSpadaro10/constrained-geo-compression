@@ -1,0 +1,97 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ==========================================================================
+ * MILESTONE 2: Operatori Lineari Impliciti (A, A^T, A^+) & Null-Space Layer
+ * - Fast Walsh-Hadamard Transform (FWHT) con Radix-8 AVX2 & L1 Cache Blocking
+ * - Rademacher Sign Flip Zero-Branch IEEE 754 (Xorshift256 AVX2 + 0x80000000)
+ * - Epilogue Fusion per il proiettore di Null-Space: x = x_range + x_net - A^+(A x_net)
+ * - Trasformata di Radon Discreta in Fixed-Point Q16.16 con Non-Temporal Stores
+ * ========================================================================== */
+
+/* --- Rademacher Sign Flip (+1/-1) Zero-Branch --- */
+void rademacher_flip_scalar(const float* in, float* out, size_t n, uint64_t seed);
+void rademacher_flip_avx2(const float* in, float* out, size_t n, uint64_t seed);
+
+/* --- Fast Walsh-Hadamard Transform (n potenza di 2, normalizzata 1/sqrt(n)) --- */
+void fwht_inplace_scalar(float* data, size_t n);
+void fwht_inplace_radix8_avx2(float* data, size_t n);
+
+/* --- Operatore Compressive Sensing Subsampled Randomized Hadamard Transform (SRHT)
+ * A = S * H * D (dove D = Rademacher flip da seed, H = FWHT normalizzata, S = subsampling
+ * ai primi m coefficienti permutati ciclicamente/feistel da seed).
+ * Siccome H e D sono ortogonali e simmetrici (H^T = H, D^T = D, H*H = I, D*D = I),
+ * vale che A * A^T = I_m => A^+ = A^T! Quindi A * A^+ * y = y esatto a precisione di macchina.
+ * buffer `scratch` deve avere dimensione almeno n float (allineato a 32/64 byte dall'Arena).
+ */
+void srht_forward_scalar(const float* x, float* y, size_t n, size_t m, uint64_t seed, float* scratch);
+void srht_adjoint_scalar(const float* y, float* x, size_t n, size_t m, uint64_t seed, float* scratch);
+
+void srht_forward_avx2(const float* x, float* y, size_t n, size_t m, uint64_t seed, float* scratch);
+void srht_adjoint_avx2(const float* y, float* x, size_t n, size_t m, uint64_t seed, float* scratch);
+
+/* --- Epilogue Fusion nel Layer di Null-Space:
+ * Calcola x_out = x_range + f_y - A^+(A f_y)
+ * fondendo la sottrazione e la somma con x_range direttamente nell'ultimo stadio
+ * della farfalla inversa A^+ (senza scrivere A^+(A f_y) in RAM).
+ */
+void srht_nullspace_fused_scalar(
+    const float* x_range,
+    const float* f_y,
+    float* x_out,
+    size_t n,
+    size_t m,
+    uint64_t seed,
+    float* scratch);
+
+void srht_nullspace_fused_avx2(
+    const float* x_range,
+    const float* f_y,
+    float* x_out,
+    size_t n,
+    size_t m,
+    uint64_t seed,
+    float* scratch);
+
+/* --- Trasformata di Radon Discreta 2D in Fixed-Point Q16.16 --- */
+void radon2d_forward_q16_16(
+    const float* image,
+    float* sinogram,
+    size_t img_dim,
+    size_t num_angles,
+    size_t num_rays,
+    const int32_t* cos_q16,
+    const int32_t* sin_q16);
+
+void radon2d_adjoint_q16_16(
+    const float* sinogram,
+    float* backproj,
+    size_t img_dim,
+    size_t num_angles,
+    size_t num_rays,
+    const int32_t* cos_q16,
+    const int32_t* sin_q16);
+
+/* Conjugate Gradient micro-solver su scratchpad Arena per pseudo-inversa di Radon A^+ */
+void radon2d_pinv_cg_q16_16(
+    const float* sinogram,
+    float* x_pinv,
+    size_t img_dim,
+    size_t num_angles,
+    size_t num_rays,
+    const int32_t* cos_q16,
+    const int32_t* sin_q16,
+    size_t max_iters,
+    float* scratch_arena);
+
+/* Non-Temporal Streaming Store per array allineati a 32/64 byte */
+void stream_copy_avx2(const float* src, float* dst, size_t n);
+
+#ifdef __cplusplus
+}
+#endif
