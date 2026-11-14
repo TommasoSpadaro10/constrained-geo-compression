@@ -21,6 +21,7 @@ add_library(nn_kernels STATIC
     src/activation_kernels.c
     src/space_filling_kernels.c
     src/implicit_operators_kernels.c
+    src/router_kernels.c
 )
 target_link_libraries(nn_kernels PUBLIC m)
 
