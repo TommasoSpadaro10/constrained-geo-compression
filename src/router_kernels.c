@@ -1,6 +1,7 @@
 #include "router_kernels.h"
 #include <stddef.h>
 #include <math.h>
+#include <immintrin.h>
 
 // Helper function to compute autocorrelation
 static double compute_autocorrelation(const float* data, size_t size) {
@@ -107,8 +108,70 @@ static double compute_structure_tensor_anisotropy(const float* data, size_t size
 }
 
 void kernel_autocorrelation_hurst_decision(const float* data, size_t size, BlockAnalyticsMetrics* metrics) {
-    metrics->autocorrelation = compute_autocorrelation(data, size);
-    metrics->hurst_exponent = compute_hurst_exponent(data, size);
+    if (size < 2) { metrics->autocorrelation = 0.0; metrics->hurst_exponent = 0.0; return; }
+    
+    // AVX2 implementation
+    size_t i = 0;
+    __m256 sum_x = _mm256_setzero_ps();
+    __m256 sum_x2 = _mm256_setzero_ps();
+    __m256 sum_x_x1 = _mm256_setzero_ps();
+    __m256 sum_dx2 = _mm256_setzero_ps();
+    
+    for (i = 0; i + 8 < size; i += 8) {
+        __m256 v_x = _mm256_loadu_ps(data + i);
+        __m256 v_x1 = _mm256_loadu_ps(data + i + 1);
+        __m256 v_dx = _mm256_sub_ps(v_x1, v_x);
+        
+        sum_x = _mm256_add_ps(sum_x, v_x);
+        sum_x2 = _mm256_add_ps(sum_x2, _mm256_mul_ps(v_x, v_x));
+        sum_x_x1 = _mm256_add_ps(sum_x_x1, _mm256_mul_ps(v_x, v_x1));
+        sum_dx2 = _mm256_add_ps(sum_dx2, _mm256_mul_ps(v_dx, v_dx));
+    }
+    
+    // Process remaining elements
+    double sum_x_val = 0.0, sum_x2_val = 0.0, sum_x_x1_val = 0.0, sum_dx2_val = 0.0;
+    for (; i < size; i++) {
+        sum_x_val += data[i];
+        sum_x2_val += data[i] * data[i];
+        if (i < size - 1) {
+            sum_x_x1_val += data[i] * data[i + 1];
+            sum_dx2_val += (data[i + 1] - data[i]) * (data[i + 1] - data[i]);
+        }
+    }
+    
+    // Manual reduction of AVX2 registers to scalar values
+    float sum_x_arr[8], sum_x2_arr[8], sum_x_x1_arr[8], sum_dx2_arr[8];
+    _mm256_storeu_ps(sum_x_arr, sum_x);
+    _mm256_storeu_ps(sum_x2_arr, sum_x2);
+    _mm256_storeu_ps(sum_x_x1_arr, sum_x_x1);
+    _mm256_storeu_ps(sum_dx2_arr, sum_dx2);
+    
+    for (int j = 0; j < 8; j++) {
+        sum_x_val += sum_x_arr[j];
+        sum_x2_val += sum_x2_arr[j];
+        sum_x_x1_val += sum_x_x1_arr[j];
+        sum_dx2_val += sum_dx2_arr[j];
+    }
+    
+    // Compute autocorrelation and Hurst exponent
+    double mean = sum_x_val / size;
+    double variance = (sum_x2_val / size) - (mean * mean);
+    
+    if (variance == 0.0) {
+        metrics->autocorrelation = 0.0;
+        metrics->hurst_exponent = 0.0;
+        return;
+    }
+    
+    double autocorr = (sum_x_x1_val / (size - 1) - mean * mean) / variance;
+    double hurst = 0.5 + 0.5 * autocorr;
+    
+    // Clamp to [0, 1]
+    if (hurst < 0.0) hurst = 0.0;
+    if (hurst > 1.0) hurst = 1.0;
+    
+    metrics->autocorrelation = autocorr;
+    metrics->hurst_exponent = hurst;
 }
 
 void kernel_spectral_gini_decision(const float* data, size_t size, BlockAnalyticsMetrics* metrics) {
