@@ -128,7 +128,36 @@ void kernel_autocorrelation_hurst_decision(const float* data, size_t size, Block
         sum_dx2 = _mm256_add_ps(sum_dx2, _mm256_mul_ps(v_dx, v_dx));
     }
     
-    // Process remaining elements
+    // Horizontal reduction of AVX2 registers to scalar values
+    double s_x = 0.0, s_x2 = 0.0, s_x_x1 = 0.0, s_dx2 = 0.0;
+    float sum_x_arr[8], sum_x2_arr[8], sum_x_x1_arr[8], sum_dx2_arr[8];
+    _mm256_storeu_ps(sum_x_arr, sum_x);
+    _mm256_storeu_ps(sum_x2_arr, sum_x2);
+    _mm256_storeu_ps(sum_x_x1_arr, sum_x_x1);
+    _mm256_storeu_ps(sum_dx2_arr, sum_dx2);
+    
+    for (int j = 0; j < 8; j++) {
+        s_x += sum_x_arr[j];
+        s_x2 += sum_x2_arr[j];
+        s_x_x1 += sum_x_x1_arr[j];
+        s_dx2 += sum_dx2_arr[j];
+    }
+    
+    // Process remaining elements (tail)
+    for (; i < size - 1; ++i) {
+        s_x += data[i];
+        s_x2 += data[i] * data[i];
+        s_x_x1 += data[i] * data[i + 1];
+        s_dx2 += (data[i + 1] - data[i]) * (data[i + 1] - data[i]);
+    }
+    
+    // Handle last element if needed
+    if (i == size - 1) {
+        s_x += data[i];
+        s_x2 += data[i] * data[i];
+    }
+    
+    // Process remaining elements (tail)
     double sum_x_val = 0.0, sum_x2_val = 0.0, sum_x_x1_val = 0.0, sum_dx2_val = 0.0;
     for (; i < size; i++) {
         sum_x_val += data[i];
@@ -137,20 +166,6 @@ void kernel_autocorrelation_hurst_decision(const float* data, size_t size, Block
             sum_x_x1_val += data[i] * data[i + 1];
             sum_dx2_val += (data[i + 1] - data[i]) * (data[i + 1] - data[i]);
         }
-    }
-    
-    // Manual reduction of AVX2 registers to scalar values
-    float sum_x_arr[8], sum_x2_arr[8], sum_x_x1_arr[8], sum_dx2_arr[8];
-    _mm256_storeu_ps(sum_x_arr, sum_x);
-    _mm256_storeu_ps(sum_x2_arr, sum_x2);
-    _mm256_storeu_ps(sum_x_x1_arr, sum_x_x1);
-    _mm256_storeu_ps(sum_dx2_arr, sum_dx2);
-    
-    for (int j = 0; j < 8; j++) {
-        sum_x_val += sum_x_arr[j];
-        sum_x2_val += sum_x2_arr[j];
-        sum_x_x1_val += sum_x_x1_arr[j];
-        sum_dx2_val += sum_dx2_arr[j];
     }
     
     // Compute autocorrelation and Hurst exponent
