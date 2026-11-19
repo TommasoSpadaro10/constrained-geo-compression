@@ -356,3 +356,18 @@ void kernel_structure_tensor_anisotropy_decision(const float* data, size_t dim_x
     // Store result in metrics
     metrics->structure_tensor_anisotropy = anisotropy;
 }
+
+void router_evaluate_block(const float* data, size_t dim_x, size_t dim_y, size_t dim_z, RouterConfig* config, BlockAnalyticsMetrics* metrics) {
+    size_t size = dim_x * dim_y * dim_z;
+    
+    // Call the three analytical kernels
+    kernel_autocorrelation_hurst_decision(data, size, metrics);
+    kernel_spectral_gini_decision(data, size, metrics);
+    kernel_structure_tensor_anisotropy_decision(data, dim_x, dim_y, dim_z, metrics);
+    
+    // Apply rules to populate config
+    config->use_hilbert = (metrics->autocorrelation > 0.7 || metrics->hurst_exponent > 0.6) ? 1 : 0;
+    config->use_hadamard_cs = (metrics->spectral_gini > 0.5) ? 1 : 0;
+    config->use_radon = (metrics->structure_tensor_anisotropy > 0.4) ? 1 : 0;
+    config->quantization_mode = ROUTER_QUANT_FLOAT16;
+}
