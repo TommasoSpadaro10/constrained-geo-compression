@@ -2,6 +2,7 @@
 #include <stddef.h>
 #include <math.h>
 #include <immintrin.h>
+#include <stdlib.h>
 
 // Helper function to compute autocorrelation
 static double compute_autocorrelation(const float* data, size_t size) {
@@ -107,6 +108,35 @@ static double compute_structure_tensor_anisotropy(const float* data, size_t size
     return anisotropy;
 }
 
+// Fast Walsh-Hadamard Transform (FWT) implementation
+// 8-stage radix-2 with simple nested loops
+static void fwt(float* data, size_t size) {
+    // For a 256-element block, we need 8 stages
+    // Each stage processes pairs of elements
+    for (int stage = 0; stage < 8; stage++) {
+        int step = 1 << (stage + 1);
+        int half_step = 1 << stage;
+        
+        for (int i = 0; i < size; i += step) {
+            for (int j = 0; j < half_step; j++) {
+                float a = data[i + j];
+                float b = data[i + j + half_step];
+                data[i + j] = a + b;
+                data[i + j + half_step] = a - b;
+            }
+        }
+    }
+}
+
+// Comparison function for qsort
+static int compare_floats(const void* a, const void* b) {
+    const float* fa = (const float*)a;
+    const float* fb = (const float*)b;
+    if (*fa < *fb) return -1;
+    if (*fa > *fb) return 1;
+    return 0;
+}
+
 void kernel_autocorrelation_hurst_decision(const float* data, size_t size, BlockAnalyticsMetrics* metrics) {
     if (size < 2) { metrics->autocorrelation = 0.0; metrics->hurst_exponent = 0.0; return; }
     
@@ -176,7 +206,55 @@ void kernel_autocorrelation_hurst_decision(const float* data, size_t size, Block
 }
 
 void kernel_spectral_gini_decision(const float* data, size_t size, BlockAnalyticsMetrics* metrics) {
-    metrics->spectral_gini = compute_spectral_gini(data, size);
+    if (size < 256) {
+        metrics->spectral_gini = 0.0;
+        return;
+    }
+    
+    // Process data in blocks of 256 elements
+    size_t num_blocks = size / 256;
+    double total_gini = 0.0;
+    
+    for (size_t block = 0; block < num_blocks; block++) {
+        // Copy data to local buffer
+        float buf[256];
+        for (int i = 0; i < 256; i++) {
+            buf[i] = data[block * 256 + i];
+        }
+        
+        // Apply FWT in-place
+        fwt(buf, 256);
+        
+        // Compute absolute values
+        for (int i = 0; i < 256; i++) {
+            buf[i] = fabsf(buf[i]);
+        }
+        
+        // Sort in ascending order
+        qsort(buf, 256, sizeof(float), compare_floats);
+        
+        // Calculate Gini coefficient
+        double sum = 0.0;
+        for (int i = 0; i < 256; i++) {
+            sum += buf[i];
+        }
+        
+        if (sum == 0.0) {
+            total_gini += 0.0;
+            continue;
+        }
+        
+        double gini_sum = 0.0;
+        for (int i = 0; i < 256; i++) {
+            gini_sum += (256 - i + 0.5) * buf[i];
+        }
+        
+        double gini = 1.0 - 2.0 * gini_sum / (256 * sum);
+        total_gini += gini;
+    }
+    
+    // Calculate average Gini coefficient
+    metrics->spectral_gini = total_gini / num_blocks;
 }
 
 void kernel_structure_tensor_anisotropy_decision(const float* data, size_t size, BlockAnalyticsMetrics* metrics) {
