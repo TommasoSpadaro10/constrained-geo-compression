@@ -64,7 +64,7 @@ typedef struct {
 // Function signatures for router kernels
 void kernel_autocorrelation_hurst_decision(const float* data, size_t size, BlockAnalyticsMetrics* metrics);
 void kernel_spectral_gini_decision(const float* data, size_t size, BlockAnalyticsMetrics* metrics);
-void kernel_structure_tensor_anisotropy_decision(const float* data, size_t size, BlockAnalyticsMetrics* metrics);
+void kernel_structure_tensor_anisotropy_decision(const float* data, size_t dim_x, size_t dim_y, size_t dim_z, BlockAnalyticsMetrics* metrics);
 
 #ifdef __cplusplus
 }

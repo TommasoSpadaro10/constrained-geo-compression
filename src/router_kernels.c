@@ -257,6 +257,6 @@ void kernel_spectral_gini_decision(const float* data, size_t size, BlockAnalytic
     metrics->spectral_gini = total_gini / num_blocks;
 }
 
-void kernel_structure_tensor_anisotropy_decision(const float* data, size_t size, BlockAnalyticsMetrics* metrics) {
-    metrics->structure_tensor_anisotropy = compute_structure_tensor_anisotropy(data, size);
+void kernel_structure_tensor_anisotropy_decision(const float* data, size_t dim_x, size_t dim_y, size_t dim_z, BlockAnalyticsMetrics* metrics) {
+    metrics->structure_tensor_anisotropy = 0.0;
 }
