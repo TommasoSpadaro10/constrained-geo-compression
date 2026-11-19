@@ -269,16 +269,70 @@ void kernel_structure_tensor_anisotropy_decision(const float* data, size_t dim_x
     // Loop over all interior points (1 to dim-2 in each dimension)
     for (size_t z = 1; z < dim_z - 1; z++) {
         for (size_t y = 1; y < dim_y - 1; y++) {
-            for (size_t x = 1; x < dim_x - 1; x++) {
-                // Calculate linear index
-                size_t idx = z * dim_x * dim_y + y * dim_x + x;
+            size_t base_idx = z * dim_x * dim_y + y * dim_x;
+            
+            // Process x in blocks of 8 using AVX2
+            size_t x = 1;
+            
+            // AVX2 registers for accumulating the 6 components
+            __m256 v_Jxx = _mm256_setzero_ps();
+            __m256 v_Jyy = _mm256_setzero_ps();
+            __m256 v_Jzz = _mm256_setzero_ps();
+            __m256 v_Jxy = _mm256_setzero_ps();
+            __m256 v_Jxz = _mm256_setzero_ps();
+            __m256 v_Jyz = _mm256_setzero_ps();
+            
+            // Process 8 elements at a time
+            for (; x + 8 <= dim_x - 1; x += 8) {
+                size_t idx = base_idx + x;
+                
+                // Load data for x-1, x+1, y-offset, y+offset, z-offset, z+offset
+                __m256 v_x_minus_1 = _mm256_loadu_ps(data + idx - 1);
+                __m256 v_x_plus_1 = _mm256_loadu_ps(data + idx + 1);
+                __m256 v_y_minus = _mm256_loadu_ps(data + idx - dim_x);
+                __m256 v_y_plus = _mm256_loadu_ps(data + idx + dim_x);
+                __m256 v_z_minus = _mm256_loadu_ps(data + idx - dim_x * dim_y);
+                __m256 v_z_plus = _mm256_loadu_ps(data + idx + dim_x * dim_y);
+                
+                // Calculate gradients
+                __m256 v_gx = _mm256_mul_ps(_mm256_sub_ps(v_x_plus_1, v_x_minus_1), _mm256_set1_ps(0.5f));
+                __m256 v_gy = _mm256_mul_ps(_mm256_sub_ps(v_y_plus, v_y_minus), _mm256_set1_ps(0.5f));
+                __m256 v_gz = _mm256_mul_ps(_mm256_sub_ps(v_z_plus, v_z_minus), _mm256_set1_ps(0.5f));
+                
+                // Accumulate products for structure tensor components
+                v_Jxx = _mm256_fmadd_ps(v_gx, v_gx, v_Jxx);
+                v_Jyy = _mm256_fmadd_ps(v_gy, v_gy, v_Jyy);
+                v_Jzz = _mm256_fmadd_ps(v_gz, v_gz, v_Jzz);
+                v_Jxy = _mm256_fmadd_ps(v_gx, v_gy, v_Jxy);
+                v_Jxz = _mm256_fmadd_ps(v_gx, v_gz, v_Jxz);
+                v_Jyz = _mm256_fmadd_ps(v_gy, v_gz, v_Jyz);
+            }
+            
+            // Horizontal reduction of AVX2 registers to scalar values
+            float Jxx_arr[8], Jyy_arr[8], Jzz_arr[8], Jxy_arr[8], Jxz_arr[8], Jyz_arr[8];
+            _mm256_storeu_ps(Jxx_arr, v_Jxx);
+            _mm256_storeu_ps(Jyy_arr, v_Jyy);
+            _mm256_storeu_ps(Jzz_arr, v_Jzz);
+            _mm256_storeu_ps(Jxy_arr, v_Jxy);
+            _mm256_storeu_ps(Jxz_arr, v_Jxz);
+            _mm256_storeu_ps(Jyz_arr, v_Jyz);
+            
+            for (int i = 0; i < 8; i++) {
+                Jxx += Jxx_arr[i];
+                Jyy += Jyy_arr[i];
+                Jzz += Jzz_arr[i];
+                Jxy += Jxy_arr[i];
+                Jxz += Jxz_arr[i];
+                Jyz += Jyz_arr[i];
+            }
+            
+            // Process remaining elements (tail)
+            for (; x < dim_x - 1; x++) {
+                size_t idx = base_idx + x;
                 
                 // Calculate central differences for gradients
-                // x-gradient
                 double gx = (data[idx + 1] - data[idx - 1]) / 2.0;
-                // y-gradient
                 double gy = (data[idx + dim_x] - data[idx - dim_x]) / 2.0;
-                // z-gradient
                 double gz = (data[idx + dim_x * dim_y] - data[idx - dim_x * dim_y]) / 2.0;
                 
                 // Accumulate products for structure tensor components
