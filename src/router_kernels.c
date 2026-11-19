@@ -258,5 +258,47 @@ void kernel_spectral_gini_decision(const float* data, size_t size, BlockAnalytic
 }
 
 void kernel_structure_tensor_anisotropy_decision(const float* data, size_t dim_x, size_t dim_y, size_t dim_z, BlockAnalyticsMetrics* metrics) {
-    metrics->structure_tensor_anisotropy = 0.0;
+    // Initialize the 6 components of the structure tensor to 0.0
+    double Jxx = 0.0;
+    double Jyy = 0.0;
+    double Jzz = 0.0;
+    double Jxy = 0.0;
+    double Jxz = 0.0;
+    double Jyz = 0.0;
+    
+    // Loop over all interior points (1 to dim-2 in each dimension)
+    for (size_t z = 1; z < dim_z - 1; z++) {
+        for (size_t y = 1; y < dim_y - 1; y++) {
+            for (size_t x = 1; x < dim_x - 1; x++) {
+                // Calculate linear index
+                size_t idx = z * dim_x * dim_y + y * dim_x + x;
+                
+                // Calculate central differences for gradients
+                // x-gradient
+                double gx = (data[idx + 1] - data[idx - 1]) / 2.0;
+                // y-gradient
+                double gy = (data[idx + dim_x] - data[idx - dim_x]) / 2.0;
+                // z-gradient
+                double gz = (data[idx + dim_x * dim_y] - data[idx - dim_x * dim_y]) / 2.0;
+                
+                // Accumulate products for structure tensor components
+                Jxx += gx * gx;
+                Jyy += gy * gy;
+                Jzz += gz * gz;
+                Jxy += gx * gy;
+                Jxz += gx * gz;
+                Jyz += gy * gz;
+            }
+        }
+    }
+    
+    // Calculate trace and Frobenius norm squared
+    double T = Jxx + Jyy + Jzz;
+    double F2 = Jxx * Jxx + Jyy * Jyy + Jzz * Jzz + 2.0 * (Jxy * Jxy + Jxz * Jxz + Jyz * Jyz);
+    
+    // Calculate anisotropy
+    double anisotropy = sqrt(fmaxf(0.0f, 1.5f * (F2 - T*T/3.0f) / (F2 + 1e-9f)));
+    
+    // Store result in metrics
+    metrics->structure_tensor_anisotropy = anisotropy;
 }
