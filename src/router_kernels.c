@@ -158,35 +158,21 @@ void kernel_autocorrelation_hurst_decision(const float* data, size_t size, Block
     }
     
     // Process remaining elements (tail)
-    double sum_x_val = 0.0, sum_x2_val = 0.0, sum_x_x1_val = 0.0, sum_dx2_val = 0.0;
-    for (; i < size; i++) {
-        sum_x_val += data[i];
-        sum_x2_val += data[i] * data[i];
-        if (i < size - 1) {
-            sum_x_x1_val += data[i] * data[i + 1];
-            sum_dx2_val += (data[i + 1] - data[i]) * (data[i + 1] - data[i]);
-        }
+    for (; i < size - 1; ++i) {
+        s_x += data[i];
+        s_x2 += data[i] * data[i];
+        s_x_x1 += data[i] * data[i + 1];
+        s_dx2 += (data[i + 1] - data[i]) * (data[i + 1] - data[i]);
     }
     
-    // Compute autocorrelation and Hurst exponent
-    double mean = sum_x_val / size;
-    double variance = (sum_x2_val / size) - (mean * mean);
-    
-    if (variance == 0.0) {
-        metrics->autocorrelation = 0.0;
-        metrics->hurst_exponent = 0.0;
-        return;
-    }
-    
-    double autocorr = (sum_x_x1_val / (size - 1) - mean * mean) / variance;
-    double hurst = 0.5 + 0.5 * autocorr;
-    
-    // Clamp to [0, 1]
-    if (hurst < 0.0) hurst = 0.0;
-    if (hurst > 1.0) hurst = 1.0;
-    
-    metrics->autocorrelation = autocorr;
-    metrics->hurst_exponent = hurst;
+    double N = (double)(size - 1);
+    double mean = s_x / N;
+    double var = (s_x2 / N) - (mean * mean);
+    double cov = (s_x_x1 / N) - (mean * mean);
+    double mean_dx2 = s_dx2 / N;
+
+    metrics->autocorrelation = (var > 1e-9) ? (cov / var) : 0.0;
+    metrics->hurst_exponent = 0.5 * log2((2.0 * var) / (mean_dx2 + 1e-9));
 }
 
 void kernel_spectral_gini_decision(const float* data, size_t size, BlockAnalyticsMetrics* metrics) {
