@@ -45,6 +45,13 @@ typedef struct {
     double structure_tensor_anisotropy;
 } BlockAnalyticsMetrics;
 
+typedef struct {
+    uint8_t use_hilbert;
+    uint8_t use_hadamard_cs;
+    uint8_t use_radon;
+    RouterQuantType quantization_mode;
+} RouterConfig;
+
 // Compressed packet header structure (exactly 32 bytes)
 #pragma pack(push, 1)
 typedef struct {
@@ -65,6 +72,7 @@ typedef struct {
 void kernel_autocorrelation_hurst_decision(const float* data, size_t size, BlockAnalyticsMetrics* metrics);
 void kernel_spectral_gini_decision(const float* data, size_t size, BlockAnalyticsMetrics* metrics);
 void kernel_structure_tensor_anisotropy_decision(const float* data, size_t dim_x, size_t dim_y, size_t dim_z, BlockAnalyticsMetrics* metrics);
+void router_evaluate_block(const float* data, size_t dim_x, size_t dim_y, size_t dim_z, RouterConfig* config, BlockAnalyticsMetrics* metrics);
 
 #ifdef __cplusplus
 }
