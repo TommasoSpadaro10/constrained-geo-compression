@@ -495,6 +495,110 @@ static void test_adaptive_pipeline_end_to_end() {
     std::cout << "[PASS] Milestone 3 - Adaptive Pipeline End-to-End (CS, Hilbert, POCS, INT8, Radon)\n";
 }
 
+
+/* 8. Test Analytical Router Metrics and Decisions (Milestone 3) */
+static void test_analytical_router_metrics_and_decisions() {
+    // 1. Segnale smooth correlato (lineare con pendenza costante)
+    {
+        const size_t n = 256;
+        std::vector<float> smooth_signal(n);
+        for (size_t i = 0; i < n; ++i) {
+            smooth_signal[i] = 1.0f + 0.05f * static_cast<float>(i);
+        }
+        auto header = nn::AnalyticalRouter::route(smooth_signal, 4, 0.5f);
+        check_true((header.flags & (nn::OPERATOR_HILBERT | nn::OPERATOR_CS_HADAMARD)) != 0,
+                   "Correlated smooth signal activates Hilbert or CS Hadamard");
+    }
+
+    // 2. Segnale a spettro sparso (sinusoide pura)
+    {
+        const size_t n = 256;
+        std::vector<float> sparse_spectrum(n);
+        for (size_t i = 0; i < n; ++i) {
+            sparse_spectrum[i] = std::sin(2.0f * 3.1415926535f * 4.0f * static_cast<float>(i) / static_cast<float>(n));
+        }
+        auto metrics = nn::AnalyticalRouter::inspect(sparse_spectrum);
+        auto header = nn::AnalyticalRouter::route(sparse_spectrum, 4, 0.5f);
+        check_true(metrics.spectral_gini > 0.35f || (header.flags & nn::OPERATOR_CS_HADAMARD) != 0,
+                   "Sparse spectrum signal yields high spectral Gini or CS Hadamard");
+    }
+
+    // 3. Segnale anisotropo (gradiente direzionale puro lungo asse Y)
+    {
+        const size_t dim = 8;
+        const size_t n = dim * dim * dim;
+        std::vector<float> aniso_signal(n, 0.0f);
+        for (size_t z = 0; z < dim; ++z) {
+            for (size_t y = 0; y < dim; ++y) {
+                for (size_t x = 0; x < dim; ++x) {
+                    aniso_signal[z * dim * dim + y * dim + x] = static_cast<float>(y) * 2.0f;
+                }
+            }
+        }
+        BlockAnalyticsMetrics metrics{};
+        kernel_structure_tensor_anisotropy_decision(aniso_signal.data(), dim, dim, dim, &metrics);
+        check_true(metrics.structure_tensor_anisotropy > 0.5f,
+                   "Anisotropic 3D signal detected by structure tensor");
+    }
+
+    std::cout << "[PASS] Milestone 3 - Analytical Router Metrics & Decisions\n";
+}
+
+/* 9. Test Packet Header Serialization & Deserialization (Milestone 3) */
+static void test_packet_header_serialization() {
+    // 1. Verifica dimensione header
+    check_true(sizeof(CompressedPacketHeader) == 32, "CompressedPacketHeader size must be exactly 32 bytes");
+
+    // 2. Header valido e payload
+    CompressedPacketHeader header{};
+    header.magic = nn::HYPR_MAGIC;
+    header.version = nn::HYPR_VERSION;
+    header.flags = nn::OPERATOR_CS_HADAMARD | nn::QUANT_INT8;
+    header.grid_dim = 16;
+    header.original_size = 4096;
+    header.compressed_measurements = 1024;
+    header.rademacher_seed = 0x12345678ULL;
+    header.quant_scale = 1065353216;
+    header.quant_offset = 0;
+    header.tolerance_half_width = 100;
+
+    std::vector<float> payload = {1.0f, 2.0f, 3.5f, -4.2f, 0.0f};
+    std::vector<uint8_t> serialized;
+    nn::AnalyticalRouter::serialize_packet(header, payload, serialized);
+
+    const size_t expected_size = 32 + payload.size() * sizeof(float);
+    check_true(serialized.size() == expected_size, "Serialized packet length matches 32 + payload bytes");
+
+    // 3. Deserializzazione valida
+    CompressedPacketHeader restored{};
+    size_t payload_offset = 0;
+    bool ok = nn::AnalyticalRouter::deserialize_header(serialized, restored, payload_offset);
+    check_true(ok, "deserialize_header returns true on valid packet");
+    check_true(payload_offset == 32, "payload_offset is exactly 32 bytes");
+    check_true(restored.magic == header.magic, "magic matches");
+    check_true(restored.version == header.version, "version matches");
+    check_true(restored.flags == header.flags, "flags match");
+    check_true(restored.grid_dim == header.grid_dim, "grid_dim matches");
+    check_true(restored.original_size == header.original_size, "original_size matches");
+    check_true(restored.compressed_measurements == header.compressed_measurements, "compressed_measurements matches");
+
+    // 4. Casi limite: buffer tronco (< 32 byte)
+    std::vector<uint8_t> truncated(serialized.begin(), serialized.begin() + 20);
+    CompressedPacketHeader bad_hdr{};
+    size_t bad_offset = 0;
+    check_true(!nn::AnalyticalRouter::deserialize_header(truncated, bad_hdr, bad_offset),
+               "deserialize_header rejects truncated buffer (< 32 bytes)");
+
+    // 5. Casi limite: magic errato
+    std::vector<uint8_t> corrupted = serialized;
+    corrupted[0] = 0x00;
+    corrupted[1] = 0x00;
+    check_true(!nn::AnalyticalRouter::deserialize_header(corrupted, bad_hdr, bad_offset),
+               "deserialize_header rejects bad magic");
+
+    std::cout << "[PASS] Milestone 3 - Packet Header Serialization & Deserialization\n";
+}
+
 int main() {
     std::cout << "====================================================================\n";
     std::cout << "  HYPERURANION SCIENTIFIC & NEURAL ENGINE - QA VERIFICATION SUITE   \n";
@@ -506,6 +610,8 @@ int main() {
     test_radon_q16_16();
     test_end_to_end_range_nullspace_decoder();
     test_adaptive_pipeline_end_to_end();
+    test_analytical_router_metrics_and_decisions();
+    test_packet_header_serialization();
     std::cout << "====================================================================\n";
     std::cout << "  TUTTI I TEST INVARIANTI E BENCHMARK SUPERATI CON SUCCESSO!        \n";
     std::cout << "====================================================================\n";
