@@ -6,6 +6,7 @@
 #include "router_kernels.h"
 
 namespace nn {
+using ::CompressedPacketHeader;
 
 // Magic number and version
 constexpr uint32_t HYPR_MAGIC = 0x48595052; // ASCII 'HYPR'
