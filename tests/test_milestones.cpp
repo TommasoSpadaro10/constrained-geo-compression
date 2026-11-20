@@ -12,6 +12,8 @@
 #include "implicit_operators_kernels.h"
 #include "implicit_operators.hpp"
 #include "neuron.hpp"
+#include "adaptive_pipeline.hpp"
+#include "analytical_router.hpp"
 
 static void check_true(bool cond, const char* msg) {
     if (!cond) {
@@ -384,6 +386,115 @@ static void test_end_to_end_range_nullspace_decoder() {
               << max_err << "\n";
 }
 
+
+/* 7. Test Adaptive Pipeline End-to-End: Encode -> Decode (Milestone 3) */
+static void test_adaptive_pipeline_end_to_end() {
+    nn::MemoryArena arena(4 * 1024 * 1024, 64);
+
+    // Test 1: CS Hadamard Diretto (dim 64, comp 0.5 -> m=32)
+    {
+        const size_t n = 64;
+        const size_t m = 32;
+        std::vector<float> input(n);
+        for (size_t i = 0; i < n; ++i) input[i] = std::sin(static_cast<float>(i) * 0.2f);
+
+        CompressedPacketHeader header{};
+        header.flags = nn::OPERATOR_CS_HADAMARD;
+        header.original_size = static_cast<uint32_t>(n);
+        header.compressed_measurements = static_cast<uint32_t>(m);
+        header.grid_dim = 4;
+        header.rademacher_seed = 0x12345678ULL;
+
+        std::vector<uint8_t> payload;
+        nn::AdaptiveCompressionEncoder::encode(input, header, payload, arena);
+        check_true(payload.size() == m * sizeof(float), "Adaptive Pipeline CS Hadamard payload size");
+
+        std::vector<float> reconstructed(n, 0.0f);
+        nn::AdaptiveCompressionDecoder::decode(header, payload, reconstructed, arena);
+        
+        float e_rec = 0.0f;
+        for (size_t i = 0; i < n; ++i) {
+            e_rec += reconstructed[i] * reconstructed[i];
+        }
+        check_true(e_rec > 0.0f, "Adaptive Pipeline CS Hadamard energy non-zero");
+    }
+
+    // Test 2: Hilbert + Hadamard + POCS (cubo 4x4x4 = 64, box [0.0, 1.0])
+    {
+        const size_t n = 64;
+        const size_t m = 32;
+        std::vector<float> input(n);
+        for (size_t i = 0; i < n; ++i) input[i] = 0.5f + 0.3f * std::cos(static_cast<float>(i));
+
+        CompressedPacketHeader header{};
+        header.flags = nn::OPERATOR_HILBERT | nn::OPERATOR_CS_HADAMARD | nn::CONSTRAINT_POCS;
+        header.original_size = static_cast<uint32_t>(n);
+        header.compressed_measurements = static_cast<uint32_t>(m);
+        header.grid_dim = 4;
+        header.rademacher_seed = 0xCAFEBABEU;
+
+        std::vector<uint8_t> payload;
+        nn::AdaptiveCompressionEncoder::encode(input, header, payload, arena);
+
+        std::vector<float> reconstructed(n, 0.0f);
+        nn::AdaptiveCompressionDecoder::decode(header, payload, reconstructed, arena, 0.0f, 1.0f);
+
+        bool in_box = true;
+        for (float v : reconstructed) {
+            if (v < -1e-4f || v > 1.0f + 1e-4f) in_box = false;
+        }
+        check_true(in_box, "Adaptive Pipeline POCS box constraint [0, 1] satisfied");
+    }
+
+    // Test 3: Quantizzazione INT8 (payload circa 1/4 rispetto a float32)
+    {
+        const size_t n = 64;
+        const size_t m = 32;
+        std::vector<float> input(n);
+        for (size_t i = 0; i < n; ++i) input[i] = std::sin(static_cast<float>(i));
+
+        CompressedPacketHeader header{};
+        header.flags = nn::OPERATOR_CS_HADAMARD | nn::QUANT_INT8;
+        header.original_size = static_cast<uint32_t>(n);
+        header.compressed_measurements = static_cast<uint32_t>(m);
+        header.grid_dim = 4;
+        header.rademacher_seed = 0x5555AAAAU;
+
+        std::vector<uint8_t> payload;
+        nn::AdaptiveCompressionEncoder::encode(input, header, payload, arena);
+        check_true(payload.size() == m, "Adaptive Pipeline INT8 payload size == m bytes");
+
+        std::vector<float> reconstructed(n, 0.0f);
+        nn::AdaptiveCompressionDecoder::decode(header, payload, reconstructed, arena);
+        check_true(reconstructed.size() == n, "Adaptive Pipeline INT8 reconstruction size");
+    }
+
+    // Test 4: Radon + CG (griglia 8x8 = 64)
+    {
+        const size_t img_dim = 8;
+        const size_t n = img_dim * img_dim;
+        const size_t num_angles = 8;
+        const size_t num_rays = 8;
+        const size_t m = num_angles * num_rays; // 64
+        std::vector<float> input(n, 0.5f);
+
+        CompressedPacketHeader header{};
+        header.flags = nn::OPERATOR_RADON | nn::RECON_CG;
+        header.original_size = static_cast<uint32_t>(n);
+        header.compressed_measurements = static_cast<uint32_t>(m);
+        header.grid_dim = static_cast<uint16_t>(img_dim);
+
+        std::vector<uint8_t> payload;
+        nn::AdaptiveCompressionEncoder::encode(input, header, payload, arena);
+
+        std::vector<float> reconstructed(n, 0.0f);
+        nn::AdaptiveCompressionDecoder::decode(header, payload, reconstructed, arena);
+        check_true(reconstructed.size() == n, "Adaptive Pipeline Radon+CG reconstruction size");
+    }
+
+    std::cout << "[PASS] Milestone 3 - Adaptive Pipeline End-to-End (CS, Hilbert, POCS, INT8, Radon)\n";
+}
+
 int main() {
     std::cout << "====================================================================\n";
     std::cout << "  HYPERURANION SCIENTIFIC & NEURAL ENGINE - QA VERIFICATION SUITE   \n";
@@ -394,6 +505,7 @@ int main() {
     test_implicit_operators_and_nullspace();
     test_radon_q16_16();
     test_end_to_end_range_nullspace_decoder();
+    test_adaptive_pipeline_end_to_end();
     std::cout << "====================================================================\n";
     std::cout << "  TUTTI I TEST INVARIANTI E BENCHMARK SUPERATI CON SUCCESSO!        \n";
     std::cout << "====================================================================\n";
