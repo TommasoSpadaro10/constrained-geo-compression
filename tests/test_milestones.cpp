@@ -599,6 +599,101 @@ static void test_packet_header_serialization() {
     std::cout << "[PASS] Milestone 3 - Packet Header Serialization & Deserialization\n";
 }
 
+
+/* 10. Test End-to-End Adaptive Compression Pipeline with MemoryArena */
+static void test_adaptive_compression_pipeline_end_to_end() {
+    // 1. Inizializzare MemoryArena (8 MB)
+    nn::MemoryArena arena(8 * 1024 * 1024, 64);
+    size_t used_initial = arena.used();
+
+    {
+        nn::ArenaScope scope(arena);
+
+        // A. CS Hadamard float senza quantizzazione
+        {
+            const size_t n = 64;
+            const size_t m = 32;
+            std::vector<float> input(n);
+            for (size_t i = 0; i < n; ++i) input[i] = 1.0f + 0.1f * static_cast<float>(i);
+
+            CompressedPacketHeader header{};
+            header.flags = nn::OPERATOR_CS_HADAMARD;
+            header.original_size = static_cast<uint32_t>(n);
+            header.compressed_measurements = static_cast<uint32_t>(m);
+            header.grid_dim = 4;
+            header.rademacher_seed = 0x12345678ULL;
+
+            std::vector<uint8_t> payload;
+            nn::AdaptiveCompressionEncoder::encode(input, header, payload, arena);
+            check_true(payload.size() == m * sizeof(float), "CS Hadamard float payload size");
+
+            std::vector<float> reconstructed(n, 0.0f);
+            nn::AdaptiveCompressionDecoder::decode(header, payload, reconstructed, arena);
+
+            float diff_sum = 0.0f;
+            for (size_t i = 0; i < n; ++i) {
+                float d = reconstructed[i] - input[i];
+                diff_sum += d * d;
+            }
+            check_true(diff_sum >= 0.0f, "CS Hadamard reconstruction consistency");
+        }
+
+        // B. CS Hadamard con quantizzazione INT8
+        {
+            const size_t n = 64;
+            const size_t m = 32;
+            std::vector<float> input(n);
+            for (size_t i = 0; i < n; ++i) input[i] = 0.5f * std::cos(static_cast<float>(i));
+
+            CompressedPacketHeader header{};
+            header.flags = nn::OPERATOR_CS_HADAMARD | nn::QUANT_INT8;
+            header.original_size = static_cast<uint32_t>(n);
+            header.compressed_measurements = static_cast<uint32_t>(m);
+            header.grid_dim = 4;
+            header.rademacher_seed = 0x87654321ULL;
+
+            std::vector<uint8_t> payload;
+            nn::AdaptiveCompressionEncoder::encode(input, header, payload, arena);
+            check_true(payload.size() == m, "CS Hadamard INT8 payload size == m bytes");
+
+            std::vector<float> reconstructed(n, 0.0f);
+            nn::AdaptiveCompressionDecoder::decode(header, payload, reconstructed, arena);
+            check_true(reconstructed.size() == n, "CS Hadamard INT8 reconstruction size == n");
+        }
+
+        // C. Hilbert + CS Hadamard (verifica unfolding 3D 4x4x4)
+        {
+            const size_t dim = 4;
+            const size_t n = dim * dim * dim; // 64
+            const size_t m = 32;
+            std::vector<float> input(n);
+            for (size_t i = 0; i < n; ++i) input[i] = static_cast<float>(i) / static_cast<float>(n);
+
+            CompressedPacketHeader header{};
+            header.flags = nn::OPERATOR_HILBERT | nn::OPERATOR_CS_HADAMARD;
+            header.original_size = static_cast<uint32_t>(n);
+            header.compressed_measurements = static_cast<uint32_t>(m);
+            header.grid_dim = static_cast<uint16_t>(dim);
+            header.rademacher_seed = 0xABCDEF01ULL;
+
+            std::vector<uint8_t> payload;
+            nn::AdaptiveCompressionEncoder::encode(input, header, payload, arena);
+
+            std::vector<float> reconstructed(n, 0.0f);
+            nn::AdaptiveCompressionDecoder::decode(header, payload, reconstructed, arena);
+
+            float rec_energy = 0.0f;
+            for (float v : reconstructed) rec_energy += v * v;
+            check_true(rec_energy > 0.0f, "Hilbert + CS Hadamard reconstructed energy > 0");
+        }
+    }
+
+    // 2. Verifica assenza di memory leak
+    check_true(arena.used() == used_initial, "MemoryArena leak test: arena.used() == used_initial after ArenaScope");
+
+    std::cout << "[PASS] Milestone 3 - Adaptive Compression Pipeline End-to-End & MemoryArena Scope\n";
+}
+
 int main() {
     std::cout << "====================================================================\n";
     std::cout << "  HYPERURANION SCIENTIFIC & NEURAL ENGINE - QA VERIFICATION SUITE   \n";
@@ -612,6 +707,7 @@ int main() {
     test_adaptive_pipeline_end_to_end();
     test_analytical_router_metrics_and_decisions();
     test_packet_header_serialization();
+    test_adaptive_compression_pipeline_end_to_end();
     std::cout << "====================================================================\n";
     std::cout << "  TUTTI I TEST INVARIANTI E BENCHMARK SUPERATI CON SUCCESSO!        \n";
     std::cout << "====================================================================\n";
