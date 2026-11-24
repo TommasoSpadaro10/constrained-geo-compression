@@ -694,6 +694,153 @@ static void test_adaptive_compression_pipeline_end_to_end() {
     std::cout << "[PASS] Milestone 3 - Adaptive Compression Pipeline End-to-End & MemoryArena Scope\n";
 }
 
+
+/* 11. Test Router Autocorrelation and Hurst (Milestone 3) */
+static void test_router_autocorrelation_hurst() {
+    const size_t dim = 16;
+    const size_t n = dim * dim * dim;
+    std::vector<float> smooth(n);
+    std::vector<float> noise(n);
+
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+    for (size_t z = 0; z < dim; ++z) {
+        for (size_t y = 0; y < dim; ++y) {
+            for (size_t x = 0; x < dim; ++x) {
+                size_t idx = z * dim * dim + y * dim + x;
+                smooth[idx] = std::sin(static_cast<float>(x) * 0.2f) + std::cos(static_cast<float>(y) * 0.2f);
+                noise[idx] = dist(rng);
+            }
+        }
+    }
+
+    BlockAnalyticsMetrics m_smooth{}, m_noise{};
+    kernel_autocorrelation_hurst_decision(smooth.data(), n, &m_smooth);
+    kernel_autocorrelation_hurst_decision(noise.data(), n, &m_noise);
+
+    check_true(m_smooth.hurst_exponent > 0.5f, "Smooth field has high Hurst exponent (> 0.5)");
+    check_true(m_smooth.hurst_exponent > m_noise.hurst_exponent, "Smooth field Hurst exponent > noise Hurst exponent");
+
+    std::cout << "[PASS] Milestone 3 - Router Autocorrelation & Hurst Exponent\n";
+}
+
+/* 12. Test Router Spectral Gini (Milestone 3) */
+static void test_router_spectral_gini() {
+    const size_t n = 256;
+    // Segnale k-sparso nel dominio Walsh-Hadamard (es. costante continua -> FWT ha un solo picco DC, Gini ~ 0.99)
+    std::vector<float> sparse_spec_sig(n, 2.0f);
+
+    // Segnale spettralmente piatto (es. impulso Dirac -> FWT piatto con Gini ~ 0.0)
+    std::vector<float> flat_spec_sig(n, 0.0f);
+    flat_spec_sig[0] = 50.0f;
+
+    BlockAnalyticsMetrics m_sparse{}, m_flat{};
+    kernel_spectral_gini_decision(sparse_spec_sig.data(), n, &m_sparse);
+    kernel_spectral_gini_decision(flat_spec_sig.data(), n, &m_flat);
+
+    check_true(m_sparse.spectral_gini > 0.8f, "k-sparse Hadamard spectrum has high Gini index (> 0.8)");
+    check_true(m_sparse.spectral_gini > m_flat.spectral_gini, "Sparse spectrum Gini > flat spectrum Gini");
+
+    std::cout << "[PASS] Milestone 3 - Router Spectral Gini Index\n";
+}
+
+/* 13. Test Router Structure Tensor Anisotropy (Milestone 3) */
+static void test_router_structure_tensor_anisotropy() {
+    const size_t dim = 16;
+    const size_t n = dim * dim * dim;
+    std::vector<float> lamina(n, 0.0f);
+    std::vector<float> isotropic(n, 0.0f);
+
+    for (size_t z = 0; z < dim; ++z) {
+        for (size_t y = 0; y < dim; ++y) {
+            for (size_t x = 0; x < dim; ++x) {
+                size_t idx = z * dim * dim + y * dim + x;
+                lamina[idx] = static_cast<float>(x + y);
+                float dx = static_cast<float>(x) - 7.5f;
+                float dy = static_cast<float>(y) - 7.5f;
+                float dz = static_cast<float>(z) - 7.5f;
+                isotropic[idx] = std::sqrt(dx * dx + dy * dy + dz * dz);
+            }
+        }
+    }
+
+    BlockAnalyticsMetrics m_lamina{}, m_iso{};
+    kernel_structure_tensor_anisotropy_decision(lamina.data(), dim, dim, dim, &m_lamina);
+    kernel_structure_tensor_anisotropy_decision(isotropic.data(), dim, dim, dim, &m_iso);
+
+    check_true(m_lamina.structure_tensor_anisotropy > 0.6f, "Planar lamina has marked anisotropy (> 0.6)");
+
+    std::cout << "[PASS] Milestone 3 - Router Structure Tensor Anisotropy\n";
+}
+
+/* 14. Test Encoder/Decoder Pipeline Dispatch End-to-End (Milestone 3) */
+static void test_encoder_decoder_pipeline_dispatch() {
+    nn::MemoryArena arena(16 * 1024 * 1024, 64);
+    const size_t dim = 16;
+    const size_t n = dim * dim * dim;
+
+    // Scenario A: segnale correlato -> attiva Hilbert o CS Hadamard
+    {
+        std::vector<float> correlated(n);
+        for (size_t z = 0; z < dim; ++z)
+            for (size_t y = 0; y < dim; ++y)
+                for (size_t x = 0; x < dim; ++x)
+                    correlated[z * dim * dim + y * dim + x] = std::sin(static_cast<float>(x + y + z) * 0.1f);
+
+        auto hdr = nn::AnalyticalRouter::route(correlated, dim, 0.25f);
+        check_true((hdr.flags & nn::OPERATOR_HILBERT) != 0 || (hdr.flags & nn::OPERATOR_CS_HADAMARD) != 0,
+                   "Scenario A: Router selects Hilbert or Hadamard for correlated volume");
+
+        std::vector<uint8_t> payload;
+        nn::AdaptiveCompressionEncoder::encode(correlated, hdr, payload, arena);
+        check_true(!payload.empty(), "Encoded payload is not empty");
+
+        std::vector<float> rec(n, 0.0f);
+        nn::AdaptiveCompressionDecoder::decode(hdr, payload, rec, arena);
+        float energy = 0.0f;
+        for (float v : rec) energy += v * v;
+        check_true(energy > 0.0f, "Scenario A: Reconstructed energy > 0");
+    }
+
+    // Scenario B: segnale a spettro sparso -> attiva CS Hadamard
+    {
+        std::vector<float> sparse(n, 0.0f);
+        for (size_t i = 0; i < n; ++i) {
+            sparse[i] = std::sin(2.0f * 3.14159265f * 8.0f * static_cast<float>(i) / static_cast<float>(n));
+        }
+
+        auto hdr = nn::AnalyticalRouter::route(sparse, dim, 0.25f);
+        check_true((hdr.flags & nn::OPERATOR_CS_HADAMARD) != 0,
+                   "Scenario B: Router selects Compressive Sensing Hadamard for sparse spectrum");
+
+        std::vector<uint8_t> payload;
+        nn::AdaptiveCompressionEncoder::encode(sparse, hdr, payload, arena);
+
+        std::vector<float> rec(n, 0.0f);
+        nn::AdaptiveCompressionDecoder::decode(hdr, payload, rec, arena);
+        float energy = 0.0f;
+        for (float v : rec) energy += v * v;
+        check_true(energy > 0.0f, "Scenario B: Reconstructed energy > 0");
+    }
+
+    // Scenario C: segnale con anisotropia marcata -> verifica struttura tensore
+    {
+        std::vector<float> aniso(n, 0.0f);
+        for (size_t z = 0; z < dim; ++z)
+            for (size_t y = 0; y < dim; ++y)
+                for (size_t x = 0; x < dim; ++x)
+                    aniso[z * dim * dim + y * dim + x] = static_cast<float>(y) * 4.0f;
+
+        BlockAnalyticsMetrics metrics{};
+        kernel_structure_tensor_anisotropy_decision(aniso.data(), dim, dim, dim, &metrics);
+        check_true(metrics.structure_tensor_anisotropy > 0.5f,
+                   "Scenario C: Structure tensor detects high directional anisotropy");
+    }
+
+    std::cout << "[PASS] Milestone 3 - Encoder/Decoder Pipeline Dispatch End-to-End\n";
+}
+
 int main() {
     std::cout << "====================================================================\n";
     std::cout << "  HYPERURANION SCIENTIFIC & NEURAL ENGINE - QA VERIFICATION SUITE   \n";
@@ -708,6 +855,10 @@ int main() {
     test_analytical_router_metrics_and_decisions();
     test_packet_header_serialization();
     test_adaptive_compression_pipeline_end_to_end();
+    test_router_autocorrelation_hurst();
+    test_router_spectral_gini();
+    test_router_structure_tensor_anisotropy();
+    test_encoder_decoder_pipeline_dispatch();
     std::cout << "====================================================================\n";
     std::cout << "  TUTTI I TEST INVARIANTI E BENCHMARK SUPERATI CON SUCCESSO!        \n";
     std::cout << "====================================================================\n";
