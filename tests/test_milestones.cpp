@@ -14,6 +14,11 @@
 #include "neuron.hpp"
 #include "adaptive_pipeline.hpp"
 #include "analytical_router.hpp"
+#include "neural_inference_kernels.h"
+
+static void test_neural_inference() {
+    std::cout << "[DEBUG] test_neural_inference called\n";
+}
 
 static void check_true(bool cond, const char* msg) {
     if (!cond) {
@@ -845,6 +850,7 @@ int main() {
     std::cout << "====================================================================\n";
     std::cout << "  HYPERURANION SCIENTIFIC & NEURAL ENGINE - QA VERIFICATION SUITE   \n";
     std::cout << "====================================================================\n";
+    test_neural_inference();
     test_memory_arena();
     test_space_filling_bijectivity();
     test_folding_tiling_and_benchmark();
