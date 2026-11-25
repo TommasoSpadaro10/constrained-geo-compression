@@ -16,15 +16,56 @@
 #include "analytical_router.hpp"
 #include "neural_inference_kernels.h"
 
-static void test_neural_inference() {
-    std::cout << "[DEBUG] test_neural_inference called\n";
-}
-
 static void check_true(bool cond, const char* msg) {
     if (!cond) {
         std::cerr << "[FAIL] " << msg << "\n";
         std::exit(1);
     }
+}
+
+/* 0. Test Neural Inference Micro-Kernels AVX2 vs Scalar (Milestone 4) */
+static void test_neural_inference() {
+    nn::MemoryArena arena(1024 * 1024, 32);
+    nn::ArenaScope scope(arena);
+
+    const size_t in_features = 32;
+    const size_t out_features = 16;
+
+    auto in_span  = arena.allocate_span<float>(in_features, 32);
+    auto w_span   = arena.allocate_span<float>(out_features * in_features, 32);
+    auto b_span   = arena.allocate_span<float>(out_features, 32);
+    auto out_span = arena.allocate_span<float>(out_features, 32);
+
+    for (size_t j = 0; j < in_features; ++j) {
+        in_span[j] = 1.0f;
+    }
+    for (size_t i = 0; i < out_features * in_features; ++i) {
+        w_span[i] = 0.1f;
+    }
+    for (size_t i = 0; i < out_features; ++i) {
+        b_span[i] = 0.5f;
+        out_span[i] = 0.0f;
+    }
+
+    linear_forward_avx2(in_span.data(), w_span.data(), b_span.data(), out_span.data(), in_features, out_features);
+    relu_epilogue_avx2(out_span.data(), out_features);
+
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < out_features; ++i) {
+        float acc = 0.0f;
+        for (size_t j = 0; j < in_features; ++j) {
+            acc += w_span[i * in_features + j] * in_span[j];
+        }
+        acc += b_span[i];
+        float expected = (acc > 0.0f) ? acc : 0.0f;
+        float diff = std::abs(out_span[i] - expected);
+        if (diff > max_diff) {
+            max_diff = diff;
+        }
+    }
+
+    check_true(max_diff < 1e-5f, "Neural Inference AVX2 vs Scalar");
+    std::cout << "[PASS] Milestone 4 - Neural Inference AVX2 vs Scalar (max_diff=" << std::scientific << max_diff << std::fixed << ")\n";
 }
 
 /* 1. Test MemoryArena & TensorView */
