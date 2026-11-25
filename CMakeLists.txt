@@ -22,6 +22,7 @@ add_library(nn_kernels STATIC
     src/space_filling_kernels.c
     src/implicit_operators_kernels.c
     src/router_kernels.c
+    src/neural_inference_kernels.c
 )
 target_link_libraries(nn_kernels PUBLIC m)
 
