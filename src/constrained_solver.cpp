@@ -14,11 +14,21 @@ void epilogue_fusion_avx2(const float* x_range, const float* x_neural, const flo
         __m256 sum_vec = _mm256_add_ps(x_range_vec, x_neural_vec);
         __m256 result_vec = _mm256_sub_ps(sum_vec, a_dagger_vec);
         
-        _mm256_storeu_ps(x_out + i, result_vec);
+        // Applica il vincolo di disuguaglianza POCS (positività)
+        __m256 pocs_vec = _mm256_max_ps(result_vec, _mm256_setzero_ps());
+        
+        // Usiamo _mm256_stream_ps per l'ultimo ciclo per bypassare la cache
+        if (i + 8 >= aligned_size) {
+            _mm256_stream_ps(x_out + i, pocs_vec);
+        } else {
+            _mm256_storeu_ps(x_out + i, pocs_vec);
+        }
     }
     
     // Loop scalare per gli elementi rimanenti
     for (size_t i = aligned_size; i < size; ++i) {
-        x_out[i] = x_range[i] + x_neural[i] - a_dagger_out[i];
+        float result = x_range[i] + x_neural[i] - a_dagger_out[i];
+        // Applica il vincolo di disuguaglianza POCS (positività)
+        x_out[i] = (result > 0.0f) ? result : 0.0f;
     }
 }
