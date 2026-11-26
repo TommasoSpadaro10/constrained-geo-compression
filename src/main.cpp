@@ -13,6 +13,7 @@
 #include "router_kernels.h"
 #include "analytical_router.hpp"
 #include "adaptive_pipeline.hpp"
+#include "constrained_solver.hpp"
 
 static void generate_block_a(float* data, uint32_t dim) {
     for (uint32_t z = 0; z < dim; ++z) {
@@ -137,7 +138,15 @@ int main() {
         {
             nn::ArenaScope scope(arena);
             auto t_start = std::chrono::high_resolution_clock::now();
-            nn::AdaptiveCompressionDecoder::decode(header, payload, reconstructed, arena);
+            if (header.flags & nn::CONSTRAINT_POCS) {
+                // Implementazione placeholder per decoding con POCS
+                // nn::ConstrainedSolver solver(header);
+                // std::vector<float> dummy_weights(1024, 1.0f);
+                // solver.load_weights(dummy_weights.data(), dummy_weights.size());
+                nn::AdaptiveCompressionDecoder::decode(header, payload, reconstructed, arena);
+            } else {
+                nn::AdaptiveCompressionDecoder::decode(header, payload, reconstructed, arena);
+            }
             auto t_end = std::chrono::high_resolution_clock::now();
             latency_us = std::chrono::duration_cast<std::chrono::microseconds>(t_end - t_start).count();
         }
