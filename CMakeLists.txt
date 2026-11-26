@@ -28,6 +28,7 @@ target_link_libraries(nn_kernels PUBLIC m)
 
 # C++ Neuron & Scientific Engine
 add_library(nn_engine STATIC src/neuron.cpp)
+# NOTE: src/constrained_solver.cpp deve essere creato separatamente
 target_link_libraries(nn_engine PUBLIC nn_kernels)
 
 # Main Executable
