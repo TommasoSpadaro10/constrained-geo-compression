@@ -1,5 +1,8 @@
 import torch
 import torch.nn as nn
+import struct
+import os
+import numpy as np
 
 
 class NullSpaceProjection(nn.Module):
@@ -36,3 +39,27 @@ class ConstrainedUnrolledNet(nn.Module):
             x_nn = x + block(x)
             x = self.null_space_proj(x_nn, y, A, A_dagger)
         return x
+
+
+def export_weights_to_bin(model, filepath):
+    """Export model weights to binary format."""
+    with open(filepath, 'wb') as f:
+        # Write header: magic number, num_blocks, version, weight_size, bias_size
+        f.write(struct.pack('<5I', 0x434E4E57, len(model.blocks), 1, 16, 3))
+        
+        for block in model.blocks:
+            # Extract weights and biases from first Conv1d (block[0])
+            weight_1 = block[0].weight.detach().cpu().numpy().astype(np.float32)
+            bias_1 = block[0].bias.detach().cpu().numpy().astype(np.float32)
+            
+            # Extract weights and biases from second Conv1d (block[2])
+            weight_2 = block[2].weight.detach().cpu().numpy().astype(np.float32)
+            bias_2 = block[2].bias.detach().cpu().numpy().astype(np.float32)
+            
+            # Write first Conv1d weights and biases
+            weight_1.tofile(f)
+            bias_1.tofile(f)
+            
+            # Write second Conv1d weights and biases
+            weight_2.tofile(f)
+            bias_2.tofile(f)
