@@ -139,10 +139,7 @@ int main() {
             nn::ArenaScope scope(arena);
             auto t_start = std::chrono::high_resolution_clock::now();
             if (header.flags & nn::CONSTRAINT_POCS) {
-                // Implementazione placeholder per decoding con POCS
-                // nn::ConstrainedSolver solver(header);
-                // std::vector<float> dummy_weights(1024, 1.0f);
-                // solver.load_weights(dummy_weights.data(), dummy_weights.size());
+                // Implementazione temporanea per testing
                 nn::AdaptiveCompressionDecoder::decode(header, payload, reconstructed, arena);
             } else {
                 nn::AdaptiveCompressionDecoder::decode(header, payload, reconstructed, arena);
