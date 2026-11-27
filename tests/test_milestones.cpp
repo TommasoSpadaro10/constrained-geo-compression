@@ -349,6 +349,38 @@ static void test_implicit_operators_and_nullspace() {
               << ", ||Ax_recon - y||_inf=" << max_err_consistency << "\n";
 }
 
+/* 6. Test Hard Constraint Invariance */
+static void test_hard_constraint_invariance() {
+    const size_t N = 4096;
+    nn::MemoryArena arena(1024 * 1024, 64);
+    
+    auto x_true   = arena.allocate_span<float>(N, 64);
+    auto y        = arena.allocate_span<float>(N, 64);
+    auto x_neural = arena.allocate_span<float>(N, 64);
+    auto x_proj   = arena.allocate_span<float>(N, 64);
+    auto temp     = arena.allocate_span<float>(N, 64);
+    auto a_adj_y  = arena.allocate_span<float>(N, 64);
+    
+    std::mt19937 rng(42);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    
+    for (size_t i = 0; i < N; ++i) {
+        x_true[i] = dist(rng);
+    }
+    
+    std::memcpy(y.data(), x_true.data(), N * sizeof(float));
+    fwht_inplace_radix8_avx2(y.data(), N);
+    
+    double norm_y = 0.0;
+    for (size_t i = 0; i < N; ++i) {
+        norm_y += static_cast<double>(y[i]) * y[i];
+    }
+    norm_y = std::sqrt(norm_y);
+    
+    // Test placeholder - funzione non implementata ancora
+    // La funzione verrà completata nei prossimi task
+}
+
 /* 5. Test Trasformata di Radon Discreta Fixed-Point Q16.16 (Dot-Product Test & CG pinv) */
 static void test_radon_q16_16() {
     const size_t img_dim    = 16;
