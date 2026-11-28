@@ -402,8 +402,26 @@ static void test_pocs_convergence() {
 
     std::memcpy(y.data(), x_true.data(), N * sizeof(float));
     fwht_inplace_radix8_avx2(y.data(), N);
+    
+    // POCS loop for 20 iterations
+    for (int iter = 0; iter < 20; ++iter) {
+        // Apply ReLU: x[i] = max(0.0f, x[i])
+        for (size_t i = 0; i < N; ++i) {
+            x[i] = std::max(0.0f, x[i]);
+        }
+        
+        // Project into Null-Space
+        std::memcpy(temp.data(), x.data(), N * sizeof(float));
+        fwht_inplace_radix8_avx2(temp.data(), N);
+        for (size_t i = 0; i < N; ++i) {
+            temp[i] -= y[i];
+        }
+        fwht_inplace_radix8_avx2(temp.data(), N);
+        for (size_t i = 0; i < N; ++i) {
+            x[i] -= temp[i] / N;
+        }
+    }
 }
-
 static void test_radon_q16_16() {
     const size_t img_dim    = 16;
     const size_t num_angles = 8;
