@@ -382,6 +382,28 @@ static void test_hard_constraint_invariance() {
 }
 
 /* 5. Test Trasformata di Radon Discreta Fixed-Point Q16.16 (Dot-Product Test & CG pinv) */
+static void test_pocs_convergence() {
+    const size_t N = 4096;
+    nn::MemoryArena arena(1024 * 1024, 64);
+    nn::ArenaScope scope(arena);
+
+    auto x_true = arena.allocate_span<float>(N, 64);
+    auto y = arena.allocate_span<float>(N, 64);
+    auto x = arena.allocate_span<float>(N, 64);
+    auto temp = arena.allocate_span<float>(N, 64);
+
+    std::mt19937 rng(42);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+
+    for (size_t i = 0; i < N; ++i) {
+        x_true[i] = std::abs(dist(rng));
+        x[i] = dist(rng);
+    }
+
+    std::memcpy(y.data(), x_true.data(), N * sizeof(float));
+    fwht_inplace_radix8_avx2(y.data(), N);
+}
+
 static void test_radon_q16_16() {
     const size_t img_dim    = 16;
     const size_t num_angles = 8;
