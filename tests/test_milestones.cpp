@@ -1013,6 +1013,12 @@ static void benchmark_unrolled_inference() {
     }
     check_true(max_diff < 1e-4f, "Unrolled Inference AVX2/Streaming matches scalar reference");
 
+    double bytes_moved = 2.0 * N * sizeof(float) * 100;
+    double bw_std = (bytes_moved / 1e9) / diff.count();
+    double bw_opt = (bytes_moved / 1e9) / diff_opt.count();
+    std::cout << "Std: " << bw_std << " GB/s, Opt: " << bw_opt << " GB/s\n";
+    check_true(diff_opt.count() < diff.count(), "AVX2/Streaming faster than Standard");
+
     std::cout << "[PASS] Benchmark Unrolled Inference (Std=" << diff.count()
               << " s, Opt=" << diff_opt.count() << " s, max_diff=" << max_diff << ")\n";
 }
