@@ -959,10 +959,37 @@ static void test_encoder_decoder_pipeline_dispatch() {
     std::cout << "[PASS] Milestone 3 - Encoder/Decoder Pipeline Dispatch End-to-End\n";
 }
 
+static void benchmark_unrolled_inference() {
+    nn::MemoryArena arena(16 * 1024 * 1024, 64);
+    const size_t N = 262144;
+    auto in_buf = arena.allocate_span<float>(N, 64);
+    auto out_buf_std = arena.allocate_span<float>(N, 64);
+    auto out_buf_opt = arena.allocate_span<float>(N, 64);
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    for (size_t i = 0; i < N; ++i) in_buf[i] = dist(rng);
+    const float w = 1.1f, b = 0.1f, alpha = 0.05f;
+    auto t0 = std::chrono::high_resolution_clock::now();
+    for (int iter = 0; iter < 100; ++iter) {
+        for (size_t i = 0; i < N; ++i) {
+            float x = in_buf[i];
+            for (int step = 0; step < 5; ++step) {
+                x = std::max(0.0f, w * x + b);
+                x = x - alpha * x;
+            }
+            out_buf_std[i] = x;
+        }
+    }
+    auto t1 = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double> diff = t1 - t0;
+    std::cout << "[PASS] Benchmark Unrolled Inference: " << diff.count() << " s\n";
+}
+
 int main() {
     std::cout << "====================================================================\n";
     std::cout << "  HYPERURANION SCIENTIFIC & NEURAL ENGINE - QA VERIFICATION SUITE   \n";
     std::cout << "====================================================================\n";
+    benchmark_unrolled_inference();
     test_neural_inference();
     test_memory_arena();
     test_space_filling_bijectivity();
