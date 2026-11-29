@@ -6,6 +6,7 @@
 #include <random>
 #include <chrono>
 #include <iomanip>
+#include <immintrin.h>
 
 #include "memory_arena.hpp"
 #include "space_filling_kernels.h"
@@ -982,7 +983,38 @@ static void benchmark_unrolled_inference() {
     }
     auto t1 = std::chrono::high_resolution_clock::now();
     std::chrono::duration<double> diff = t1 - t0;
-    std::cout << "[PASS] Benchmark Unrolled Inference: " << diff.count() << " s\n";
+
+    // Loop Ottimizzato AVX2 + Streaming Stores
+    const __m256 vw = _mm256_set1_ps(w);
+    const __m256 vb = _mm256_set1_ps(b);
+    const __m256 valpha = _mm256_set1_ps(alpha);
+    const __m256 vzero = _mm256_set1_ps(0.0f);
+
+    auto t2 = std::chrono::high_resolution_clock::now();
+    for (int iter = 0; iter < 100; ++iter) {
+        for (size_t i = 0; i < N; i += 8) {
+            __m256 x = _mm256_load_ps(&in_buf[i]);
+            for (int step = 0; step < 5; ++step) {
+                x = _mm256_fmadd_ps(vw, x, vb);
+                x = _mm256_max_ps(x, vzero);
+                x = _mm256_sub_ps(x, _mm256_mul_ps(valpha, x));
+            }
+            _mm256_stream_ps(&out_buf_opt[i], x);
+        }
+        _mm_sfence();
+    }
+    auto t3 = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double> diff_opt = t3 - t2;
+
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < N; ++i) {
+        float d = std::abs(out_buf_std[i] - out_buf_opt[i]);
+        if (d > max_diff) max_diff = d;
+    }
+    check_true(max_diff < 1e-4f, "Unrolled Inference AVX2/Streaming matches scalar reference");
+
+    std::cout << "[PASS] Benchmark Unrolled Inference (Std=" << diff.count()
+              << " s, Opt=" << diff_opt.count() << " s, max_diff=" << max_diff << ")\n";
 }
 
 int main() {
