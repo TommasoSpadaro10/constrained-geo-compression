@@ -1046,6 +1046,10 @@ int main() {
     test_router_autocorrelation_hurst();
     test_router_spectral_gini();
     test_router_structure_tensor_anisotropy();
+    test_hard_constraint_invariance();
+    test_pocs_convergence();
+    benchmark_unrolled_inference();
+    std::cout << "[PASS] Milestone 4 - Constrained Deep Learning & Inference Engine\n";
     test_encoder_decoder_pipeline_dispatch();
     std::cout << "====================================================================\n";
     std::cout << "  TUTTI I TEST INVARIANTI E BENCHMARK SUPERATI CON SUCCESSO!        \n";
