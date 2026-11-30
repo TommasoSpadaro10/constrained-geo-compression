@@ -177,6 +177,7 @@ static void test_folding_tiling_and_benchmark() {
     const size_t n      = (size_t)dim * dim * dim;
 
     nn::MemoryArena arena(16 * 1024 * 1024, 64);
+    nn::ArenaScope scope(arena);
     auto src         = arena.allocate_span<float>(n, 64);
     auto folded_sc   = arena.allocate_span<float>(n, 64);
     auto folded_opt  = arena.allocate_span<float>(n, 64);
@@ -249,6 +250,7 @@ static void test_implicit_operators_and_nullspace() {
     const uint64_t seed = 0x123456789ABCDEF0ULL;
 
     nn::MemoryArena arena(32 * 1024 * 1024, 64);
+    nn::ArenaScope scope(arena);
     std::mt19937 rng(42);
     std::normal_distribution<float> dist(0.0f, 1.0f);
 
@@ -354,6 +356,7 @@ static void test_implicit_operators_and_nullspace() {
 static void test_hard_constraint_invariance() {
     const size_t N = 4096;
     nn::MemoryArena arena(1024 * 1024, 64);
+    nn::ArenaScope scope(arena);
     
     auto x_true   = arena.allocate_span<float>(N, 64);
     auto y        = arena.allocate_span<float>(N, 64);
@@ -962,6 +965,7 @@ static void test_encoder_decoder_pipeline_dispatch() {
 
 static void benchmark_unrolled_inference() {
     nn::MemoryArena arena(16 * 1024 * 1024, 64);
+    nn::ArenaScope scope(arena);
     const size_t N = 262144;
     auto in_buf = arena.allocate_span<float>(N, 64);
     auto out_buf_std = arena.allocate_span<float>(N, 64);
