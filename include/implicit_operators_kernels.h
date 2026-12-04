@@ -89,6 +89,17 @@ void radon2d_pinv_cg_q16_16(
     size_t max_iters,
     float* scratch_arena);
 
+/* Filtered Back-Projection (FBP) con filtro discreto Ram-Lak su scratchpad Arena (>= m float) */
+void radon2d_fbp_q16_16(
+    const float* sinogram,
+    float* x_fbp,
+    size_t img_dim,
+    size_t num_angles,
+    size_t num_rays,
+    const int32_t* cos_q16,
+    const int32_t* sin_q16,
+    float* scratch_arena);
+
 /* Non-Temporal Streaming Store per array allineati a 32/64 byte */
 void stream_copy_avx2(const float* src, float* dst, size_t n);
 

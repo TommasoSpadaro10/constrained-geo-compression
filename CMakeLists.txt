@@ -61,3 +61,7 @@ add_test(NAME BenchmarkStaticTomography COMMAND bench_tomography)
 add_executable(bench_drone_swarm benchmarks/02_drone_swarm_mapping/bench_drone_swarm.cpp)
 target_link_libraries(bench_drone_swarm PRIVATE nn_engine)
 add_test(NAME BenchmarkDroneSwarmMapping COMMAND bench_drone_swarm)
+
+add_executable(bench_roofline benchmarks/03_roofline_profiler/bench_roofline.cpp)
+target_link_libraries(bench_roofline PRIVATE nn_engine)
+add_test(NAME BenchmarkRooflineProfiler COMMAND bench_roofline)

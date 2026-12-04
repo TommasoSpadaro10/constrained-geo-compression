@@ -252,6 +252,18 @@ public:
             cos_q16_.data(), sin_q16_.data(), cg_iters_, scratch);
     }
 
+    /* Filtered Back-Projection (Ram-Lak ramp filter + Q16.16 backprojection, zero heap allocs) */
+    void fbp(std::span<const float> y, std::span<float> x_fbp, MemoryArena& arena) const {
+        if (y.size() != range_dim() || x_fbp.size() != domain_dim()) {
+            throw std::invalid_argument("RadonOperator::fbp dimension mismatch.");
+        }
+        ArenaScope scope(arena);
+        float* scratch = arena.allocate<float>(range_dim(), 64);
+        radon2d_fbp_q16_16(
+            y.data(), x_fbp.data(), img_dim_, num_angles_, num_rays_,
+            cos_q16_.data(), sin_q16_.data(), scratch);
+    }
+
 private:
     size_t img_dim_;
     size_t num_angles_;

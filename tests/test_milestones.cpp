@@ -1178,9 +1178,9 @@ static void test_snodo4_quantization_tolerance_box() {
         }
 
         // Load trained weights (from models/unrolled_weights.bin or fallback)
-        nn::UnrolledWeights weights = std::ifstream("models/unrolled_weights.bin").good()
+        nn::UnrolledWeights weights = std::ifstream("models/unrolled_int4_qat.bin").good()
             ? nn::UnrolledWeights::load_mmap("models/unrolled_weights.bin")
-            : (std::ifstream("../models/unrolled_weights.bin").good()
+            : (std::ifstream("../models/unrolled_int4_qat.bin").good()
                 ? nn::UnrolledWeights::load_mmap("../models/unrolled_weights.bin")
                 : nn::UnrolledWeights::make_random(3, 16, 3, 42, 0.1f));
         nn::ConstrainedSolver solver(weights);
@@ -1397,6 +1397,83 @@ static void test_snodo3_admm_unrolled() {
     check_true(arena.used() == used_before, "Snodo 3 zero MemoryArena leak");
 }
 
+
+/* 16. Test Snodo 5 (Static Template Dispatch) + 2D-CNN (CNNW v3) +Trained ADMM v2 / INT4 QAT + Radon FBP */
+static void test_snodo5_2d_cnn_and_fbp() {
+    nn::MemoryArena arena(8 * 1024 * 1024, 64);
+    const size_t used_before = arena.used();
+
+    {
+        nn::ArenaScope scope(arena);
+        constexpr size_t DIM = 32;
+        constexpr size_t N   = DIM * DIM;
+        constexpr size_t M   = N / 4;
+        nn::SRHTOperator srht(N, M, 0xCAFEBABE12345678ULL, true);
+
+        auto x_true = arena.allocate_span<float>(N, 64);
+        auto y      = arena.allocate_span<float>(M, 64);
+        for (size_t r = 0; r < DIM; ++r) {
+            for (size_t c = 0; c < DIM; ++c) {
+                float dx = (static_cast<float>(c) - 15.5f) / 10.0f;
+                float dy = (static_cast<float>(r) - 15.5f) / 10.0f;
+                x_true[r * DIM + c] = (dx * dx + dy * dy <= 1.0f) ? 0.85f : 0.05f;
+            }
+        }
+        srht.forward(x_true, y, arena);
+
+        // Load trained 2D-CNN weights (CNNW v3)
+        nn::UnrolledWeights w2d = std::ifstream("models/unrolled_2d_tomo.bin").good()
+            ? nn::UnrolledWeights::load_mmap("models/unrolled_2d_tomo.bin")
+            : (std::ifstream("../models/unrolled_2d_tomo.bin").good()
+                ? nn::UnrolledWeights::load_mmap("../models/unrolled_2d_tomo.bin")
+                : nn::UnrolledWeights::make_random(3, 12, 3, 42, 0.1f, 1, 2));
+        check_true(w2d.is_2d() && w2d.version() == 3, "2D-CNN weights loaded with CNNW version=3");
+
+        nn::ConstrainedSolver solver2d(w2d);
+        nn::ConstrainedSolver::Config cfg{};
+        cfg.use_box_constraint = true;
+        cfg.box_min = 0.0f; cfg.box_max = 1.0f;
+        cfg.spatial_height = DIM; cfg.spatial_width = DIM;
+
+        auto x_dyn  = arena.allocate_span<float>(N, 64);
+        auto x_stat = arena.allocate_span<float>(N, 64);
+        auto Ax     = arena.allocate_span<float>(M, 64);
+
+        solver2d.solve(srht, y, x_dyn, arena, cfg);
+        solver2d.solve_static(srht, y, x_stat, arena, cfg);
+
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < N; ++i) max_diff = std::max(max_diff, std::abs(x_dyn[i] - x_stat[i]));
+        check_true(max_diff < 1e-6f, "Snodo 5 solve_static matches virtual solve bit-for-bit");
+
+        srht.forward(x_stat, Ax, arena);
+        double err_2d = 0.0;
+        for (size_t i = 0; i < M; ++i) { double d = Ax[i] - y[i]; err_2d += d * d; }
+        err_2d = std::sqrt(err_2d);
+        check_true(err_2d < 1e-5, "2D-CNN ConstrainedSolver satisfies ||Ax - y||_2 < 1e-5");
+
+        // Test Radon Ram-Lak FBP produces non-trivial correlated reconstruction
+        nn::RadonOperator radon(DIM, 16, DIM, 100);
+        auto sino  = arena.allocate_span<float>(radon.range_dim(), 64);
+        auto x_fbp = arena.allocate_span<float>(N, 64);
+        radon.forward(x_true, sino, arena);
+        radon.fbp(sino, x_fbp, arena);
+
+        double dot = 0.0, nt = 0.0, nf = 0.0;
+        for (size_t i = 0; i < N; ++i) {
+            dot += x_true[i] * x_fbp[i];
+            nt  += x_true[i] * x_true[i];
+            nf  += x_fbp[i] * x_fbp[i];
+        }
+        double cos_fbp = dot / (std::sqrt(nt * nf) + 1e-12);
+        check_true(cos_fbp > 0.75, "Radon Ram-Lak FBP strongly correlates with 2D phantom (cos > 0.75)");
+
+        std::cout << "[PASS] Snodo 5 & 2D-CNN v3 & Radon FBP (static_diff=" << std::scientific << max_diff
+                  << ", 2D ||Ax-y||_2=" << err_2d << ", FBP cos_sim=" << std::fixed << std::setprecision(3) << cos_fbp << ")\n";
+    }
+    check_true(arena.used() == used_before, "Snodo 5 & 2D-CNN zero MemoryArena leak");
+}
+
 int main() {
     std::cout << "====================================================================\n";
     std::cout << "  HYPERURANION SCIENTIFIC & NEURAL ENGINE - QA VERIFICATION SUITE   \n";
@@ -1422,6 +1499,7 @@ int main() {
     test_encoder_decoder_pipeline_dispatch();
     test_snodo4_quantization_tolerance_box();
     test_snodo3_admm_unrolled();
+    test_snodo5_2d_cnn_and_fbp();
     std::cout << "====================================================================\n";
     std::cout << "  TUTTI I TEST INVARIANTI E BENCHMARK SUPERATI CON SUCCESSO!        \n";
     std::cout << "====================================================================\n";

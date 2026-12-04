@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <random>
 #include <stdexcept>
@@ -77,9 +78,6 @@ static inline void vec_sub_avx2(const float* a, const float* b, float* out, size
     }
 }
 
-/* Fused ADMM z-projection + scaled Lagrange dual update in AVX2:
- *   z[i] = clamp(x[i] + u[i], box_min, box_max)
- *   u[i] = u[i] + rho * (x[i] - z[i]) */
 static inline void admm_z_u_update_avx2(
     const float* x,
     float* z,
@@ -127,6 +125,7 @@ UnrolledWeights::UnrolledWeights(UnrolledWeights&& other) noexcept
       num_blocks_(other.num_blocks_),
       version_(other.version_),
       in_channels_(other.in_channels_),
+      spatial_dims_(other.spatial_dims_),
       hidden_channels_(other.hidden_channels_),
       kernel_size_(other.kernel_size_),
       blocks_(std::move(other.blocks_))
@@ -145,6 +144,7 @@ UnrolledWeights& UnrolledWeights::operator=(UnrolledWeights&& other) noexcept {
         num_blocks_ = other.num_blocks_;
         version_ = other.version_;
         in_channels_ = other.in_channels_;
+        spatial_dims_ = other.spatial_dims_;
         hidden_channels_ = other.hidden_channels_;
         kernel_size_ = other.kernel_size_;
         blocks_ = std::move(other.blocks_);
@@ -169,11 +169,17 @@ void UnrolledWeights::parse_buffer(const uint8_t* data, size_t size_bytes) {
     version_         = hdr[2];
     hidden_channels_ = hdr[3];
     kernel_size_     = hdr[4];
-    in_channels_     = (version_ >= 2u) ? 2u : 1u;
 
-    const size_t w1_elems = static_cast<size_t>(hidden_channels_) * in_channels_ * kernel_size_;
+    // v1: 1D IC=1 | v2: 1D IC=2 | v3: 2D IC=1 | v4: 2D IC=2
+    spatial_dims_ = (version_ >= 3u) ? 2u : 1u;
+    in_channels_  = (version_ == 2u || version_ == 4u) ? 2u : 1u;
+
+    const size_t k_elems  = (spatial_dims_ == 2u)
+        ? static_cast<size_t>(kernel_size_) * kernel_size_
+        : static_cast<size_t>(kernel_size_);
+    const size_t w1_elems = static_cast<size_t>(hidden_channels_) * in_channels_ * k_elems;
     const size_t b1_elems = static_cast<size_t>(hidden_channels_);
-    const size_t w2_elems = static_cast<size_t>(hidden_channels_) * kernel_size_;
+    const size_t w2_elems = static_cast<size_t>(hidden_channels_) * k_elems;
     const size_t b2_elems = 1;
     const size_t block_floats = w1_elems + b1_elems + w2_elems + b2_elems;
     const size_t expected_bytes = sizeof(hdr) + static_cast<size_t>(num_blocks_) * block_floats * sizeof(float);
@@ -226,13 +232,20 @@ UnrolledWeights UnrolledWeights::make_random(
     uint32_t kernel_size,
     uint32_t seed,
     float scale,
-    uint32_t in_channels)
+    uint32_t in_channels,
+    uint32_t spatial_dims)
 {
-    const uint32_t ver = (in_channels >= 2u) ? 2u : 1u;
-    const uint32_t ic  = (ver == 2u) ? 2u : 1u;
-    const size_t block_floats = static_cast<size_t>(hidden_channels) * ic * kernel_size
+    const uint32_t sdim = (spatial_dims >= 2u) ? 2u : 1u;
+    const uint32_t ic   = (in_channels >= 2u) ? 2u : 1u;
+    uint32_t ver = 1u;
+    if (sdim == 1u && ic == 2u) ver = 2u;
+    else if (sdim == 2u && ic == 1u) ver = 3u;
+    else if (sdim == 2u && ic == 2u) ver = 4u;
+
+    const size_t k_elems = (sdim == 2u) ? static_cast<size_t>(kernel_size) * kernel_size : static_cast<size_t>(kernel_size);
+    const size_t block_floats = static_cast<size_t>(hidden_channels) * ic * k_elems
                               + static_cast<size_t>(hidden_channels)
-                              + static_cast<size_t>(hidden_channels) * kernel_size
+                              + static_cast<size_t>(hidden_channels) * k_elems
                               + 1ull;
     const size_t total_bytes = 5 * sizeof(uint32_t) + num_blocks * block_floats * sizeof(float);
 
@@ -253,6 +266,52 @@ UnrolledWeights UnrolledWeights::make_random(
     return w;
 }
 
+void ConstrainedSolver::eval_block(
+    const UnrolledBlockWeights& blk,
+    const float* primal_in,
+    const float* dual_u,
+    float* dual_stack_buf,
+    float* hidden_buf,
+    float* delta_out,
+    size_t n,
+    const Config& cfg) const
+{
+    const size_t IC = weights_.in_channels();
+    const size_t H  = weights_.hidden_channels();
+    const size_t K  = weights_.kernel_size();
+
+    const float* net_in = primal_in;
+    if (IC == 2u) {
+        std::memcpy(dual_stack_buf, primal_in, n * sizeof(float));
+        if (dual_u) {
+            std::memcpy(dual_stack_buf + n, dual_u, n * sizeof(float));
+        } else {
+            std::memset(dual_stack_buf + n, 0, n * sizeof(float));
+        }
+        net_in = dual_stack_buf;
+    }
+
+    if (weights_.is_2d()) {
+        size_t img_h = cfg.spatial_height;
+        size_t img_w = cfg.spatial_width;
+        if (img_h == 0 || img_w == 0 || img_h * img_w != n) {
+            size_t side = static_cast<size_t>(std::llround(std::sqrt(static_cast<double>(n))));
+            if (side * side != n) {
+                throw std::invalid_argument("ConstrainedSolver: 2D backbone requires square domain or explicit spatial_height/width.");
+            }
+            img_h = side;
+            img_w = side;
+        }
+        conv2d_forward_avx2(net_in, blk.w1.data(), blk.b1.data(), hidden_buf, IC, H, K, K, img_h, img_w);
+        relu_epilogue_avx2(hidden_buf, H * n);
+        conv2d_forward_avx2(hidden_buf, blk.w2.data(), blk.b2.data(), delta_out, H, 1, K, K, img_h, img_w);
+    } else {
+        conv1d_forward_avx2(net_in, blk.w1.data(), blk.b1.data(), hidden_buf, IC, H, K, n);
+        relu_epilogue_avx2(hidden_buf, H * n);
+        conv1d_forward_avx2(hidden_buf, blk.w2.data(), blk.b2.data(), delta_out, H, 1, K, n);
+    }
+}
+
 void ConstrainedSolver::solve(
     const LinearOperator& op,
     std::span<const float> y,
@@ -271,13 +330,11 @@ void ConstrainedSolver::solve(
     auto x_nn    = arena.allocate_span<float>(n, 64);
     auto delta   = arena.allocate_span<float>(n, 64);
 
-    // 1. Range component: x_range = A^+ y
     op.pinv(y, x_range, arena);
     std::memcpy(x_cur.data(), x_range.data(), n * sizeof(float));
 
     const size_t IC = weights_.in_channels();
     const size_t H  = weights_.hidden_channels();
-    const size_t K  = weights_.kernel_size();
     auto hidden = (H > 0) ? arena.allocate_span<float>(H * n, 64) : std::span<float>{};
 
     auto project_measurements = [&](std::span<const float> src, std::span<float> dst) {
@@ -291,8 +348,6 @@ void ConstrainedSolver::solve(
     };
 
     if (cfg.use_admm) {
-        // Snodo 3: Primal-Dual / ADMM Unrolled
-        //   z = box-constrained auxiliary variable, u = scaled Lagrange dual multiplier
         auto z_cur = arena.allocate_span<float>(n, 64);
         auto u_cur = arena.allocate_span<float>(n, 64);
         auto v_arg = arena.allocate_span<float>(n, 64);
@@ -301,32 +356,14 @@ void ConstrainedSolver::solve(
             constraints::apply_box(z_cur, cfg.box_min, cfg.box_max);
         }
         std::memset(u_cur.data(), 0, n * sizeof(float));
-
-        // 2-channel stacked buffer [x_cur, u_cur] when weights have in_channels == 2
-        auto dual_in = (IC == 2) ? arena.allocate_span<float>(2 * n, 64) : std::span<float>{};
+        auto dual_in = (IC == 2u) ? arena.allocate_span<float>(2 * n, 64) : std::span<float>{};
 
         for (const auto& blk : weights_.blocks()) {
-            // Proximal argument: v = z - u
             vec_sub_avx2(z_cur.data(), u_cur.data(), v_arg.data(), n);
-
-            if (IC == 2) {
-                // Pass Lagrange multipliers u as extra channel: input = [v_arg, u_cur]
-                std::memcpy(dual_in.data(),     v_arg.data(), n * sizeof(float));
-                std::memcpy(dual_in.data() + n, u_cur.data(), n * sizeof(float));
-                conv1d_forward_avx2(dual_in.data(), blk.w1.data(), blk.b1.data(), hidden.data(), 2, H, K, n);
-            } else {
-                conv1d_forward_avx2(v_arg.data(), blk.w1.data(), blk.b1.data(), hidden.data(), 1, H, K, n);
-            }
-            relu_epilogue_avx2(hidden.data(), H * n);
-            conv1d_forward_avx2(hidden.data(), blk.w2.data(), blk.b2.data(), delta.data(), H, 1, K, n);
-
-            // Residual primal-dual update: x_nn = (z - u) + f_theta(...)
+            eval_block(blk, v_arg.data(), u_cur.data(), dual_in.data(), hidden.data(), delta.data(), n, cfg);
             residual_add_avx2(v_arg.data(), delta.data(), x_nn.data(), n);
-
-            // x-update: project onto measurement constraint set (Ax=y / L_inf box / 1-bit)
             project_measurements(x_nn, x_cur);
 
-            // z-update & scaled Lagrange multiplier u-update (fused AVX2)
             if (cfg.use_box_constraint) {
                 admm_z_u_update_avx2(x_cur.data(), z_cur.data(), u_cur.data(), n, cfg.box_min, cfg.box_max, cfg.admm_rho);
             } else {
@@ -334,7 +371,6 @@ void ConstrainedSolver::solve(
             }
         }
 
-        // Final output: x_cur already satisfies measurement consistency; z_cur satisfies box constraint
         if (cfg.enforce_final_nullspace || !cfg.use_box_constraint) {
             stream_copy_avx2(x_cur.data(), x_out.data(), n);
         } else {
@@ -343,19 +379,9 @@ void ConstrainedSolver::solve(
         return;
     }
 
-    // Standard POCS Unrolled loop
+    auto dual_in = (IC == 2u) ? arena.allocate_span<float>(2 * n, 64) : std::span<float>{};
     for (const auto& blk : weights_.blocks()) {
-        if (IC == 2) {
-            auto dual_in = arena.allocate_span<float>(2 * n, 64);
-            std::memcpy(dual_in.data(), x_cur.data(), n * sizeof(float));
-            std::memset(dual_in.data() + n, 0, n * sizeof(float));
-            conv1d_forward_avx2(dual_in.data(), blk.w1.data(), blk.b1.data(), hidden.data(), 2, H, K, n);
-        } else {
-            conv1d_forward_avx2(x_cur.data(), blk.w1.data(), blk.b1.data(), hidden.data(), 1, H, K, n);
-        }
-        relu_epilogue_avx2(hidden.data(), H * n);
-        conv1d_forward_avx2(hidden.data(), blk.w2.data(), blk.b2.data(), delta.data(), H, 1, K, n);
-
+        eval_block(blk, x_cur.data(), nullptr, dual_in.data(), hidden.data(), delta.data(), n, cfg);
         residual_add_avx2(x_cur.data(), delta.data(), x_nn.data(), n);
         project_measurements(x_nn, x_cur);
 

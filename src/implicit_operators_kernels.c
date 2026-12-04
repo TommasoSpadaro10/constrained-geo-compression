@@ -522,29 +522,29 @@ void radon2d_forward_q16_16(
     const int32_t half_dim_q16 = (int32_t)(img_dim << 15);
     const int32_t half_ray_q16 = (int32_t)(num_rays << 15);
     const int32_t dim_i32      = (int32_t)img_dim;
+    const int32_t t0_q16       = -half_dim_q16 + (1 << 15);
 
     for (size_t a = 0; a < num_angles; ++a) {
-        int32_t c = cos_q16[a];
-        int32_t s = sin_q16[a];
+        const int32_t c = cos_q16[a];
+        const int32_t s = sin_q16[a];
+        const int64_t step_x_q32 = -((int64_t)s << 16);
+        const int64_t step_y_q32 =  ((int64_t)c << 16);
+
         for (size_t r = 0; r < num_rays; ++r) {
-            /* Distanza dal centro in Q16.16 */
-            int32_t rho_q16 = ((int32_t)r << 16) - half_ray_q16 + (1 << 15);
+            const int32_t rho_q16 = ((int32_t)r << 16) - half_ray_q16 + (1 << 15);
+            int64_t x_q32 = ((int64_t)rho_q16 * c) - ((int64_t)t0_q16 * s);
+            int64_t y_q32 = ((int64_t)rho_q16 * s) + ((int64_t)t0_q16 * c);
             float acc = 0.0f;
 
-            /* Cammino lungo il raggio (da -half_dim a +half_dim) in Q16.16 */
+            /* Strength-reduced Q16.16 DDA: solo somme intere e shift >> 16, bit-identical a rho*c - t*s */
             for (size_t step = 0; step < img_dim; ++step) {
-                int32_t t_q16 = ((int32_t)step << 16) - half_dim_q16 + (1 << 15);
-                /* x = center + rho * cos - t * sin (in Q16.16) */
-                int64_t x_q32 = ((int64_t)rho_q16 * c) - ((int64_t)t_q16 * s);
-                int64_t y_q32 = ((int64_t)rho_q16 * s) + ((int64_t)t_q16 * c);
-                int32_t x_q16 = (int32_t)(x_q32 >> 16) + half_dim_q16;
-                int32_t y_q16 = (int32_t)(y_q32 >> 16) + half_dim_q16;
-
-                int32_t ix = x_q16 >> 16;
-                int32_t iy = y_q16 >> 16;
+                int32_t ix = ((int32_t)(x_q32 >> 16) + half_dim_q16) >> 16;
+                int32_t iy = ((int32_t)(y_q32 >> 16) + half_dim_q16) >> 16;
                 if ((uint32_t)ix < (uint32_t)dim_i32 && (uint32_t)iy < (uint32_t)dim_i32) {
                     acc += image[(size_t)iy * img_dim + (size_t)ix];
                 }
+                x_q32 += step_x_q32;
+                y_q32 += step_y_q32;
             }
             sinogram[a * num_rays + r] = acc;
         }
@@ -564,35 +564,33 @@ void radon2d_adjoint_q16_16(
     const int32_t half_dim_q16 = (int32_t)(img_dim << 15);
     const int32_t half_ray_q16 = (int32_t)(num_rays << 15);
     const int32_t dim_i32      = (int32_t)img_dim;
+    const int32_t t0_q16       = -half_dim_q16 + (1 << 15);
 
     for (size_t a = 0; a < num_angles; ++a) {
-        int32_t c = cos_q16[a];
-        int32_t s = sin_q16[a];
+        const int32_t c = cos_q16[a];
+        const int32_t s = sin_q16[a];
+        const int64_t step_x_q32 = -((int64_t)s << 16);
+        const int64_t step_y_q32 =  ((int64_t)c << 16);
+
         for (size_t r = 0; r < num_rays; ++r) {
-            float val = sinogram[a * num_rays + r];
-            int32_t rho_q16 = ((int32_t)r << 16) - half_ray_q16 + (1 << 15);
+            const float val = sinogram[a * num_rays + r];
+            const int32_t rho_q16 = ((int32_t)r << 16) - half_ray_q16 + (1 << 15);
+            int64_t x_q32 = ((int64_t)rho_q16 * c) - ((int64_t)t0_q16 * s);
+            int64_t y_q32 = ((int64_t)rho_q16 * s) + ((int64_t)t0_q16 * c);
 
             for (size_t step = 0; step < img_dim; ++step) {
-                int32_t t_q16 = ((int32_t)step << 16) - half_dim_q16 + (1 << 15);
-                int64_t x_q32 = ((int64_t)rho_q16 * c) - ((int64_t)t_q16 * s);
-                int64_t y_q32 = ((int64_t)rho_q16 * s) + ((int64_t)t_q16 * c);
-                int32_t x_q16 = (int32_t)(x_q32 >> 16) + half_dim_q16;
-                int32_t y_q16 = (int32_t)(y_q32 >> 16) + half_dim_q16;
-
-                int32_t ix = x_q16 >> 16;
-                int32_t iy = y_q16 >> 16;
+                int32_t ix = ((int32_t)(x_q32 >> 16) + half_dim_q16) >> 16;
+                int32_t iy = ((int32_t)(y_q32 >> 16) + half_dim_q16) >> 16;
                 if ((uint32_t)ix < (uint32_t)dim_i32 && (uint32_t)iy < (uint32_t)dim_i32) {
                     backproj[(size_t)iy * img_dim + (size_t)ix] += val;
                 }
+                x_q32 += step_x_q32;
+                y_q32 += step_y_q32;
             }
         }
     }
 }
 
-/* Micro-solver Conjugate Gradient per A^+ y = A^T (A A^T + eps I)^(-1) y
- * (minima norma nel Range di A^T, garantendo A * A^+ y = y).
- * Richiede scratch_arena di dimensione >= 4 * m + n float.
- */
 void radon2d_pinv_cg_q16_16(
     const float* sinogram,
     float* x_pinv,
@@ -604,53 +602,92 @@ void radon2d_pinv_cg_q16_16(
     size_t max_iters,
     float* scratch_arena)
 {
-    const size_t n = img_dim * img_dim;
     const size_t m = num_angles * num_rays;
 
-    /* Risolviamo (A * A^T) u = y nel dominio del sinogramma (dimensione m),
-     * poi poniamo x_pinv = A^T u. */
+    /* Risolviamo (A * A^T + eps*I) u = y nel dominio del sinogramma con accumulatori fp64
+     * per evitare perdita di ortogonalit? di Krylov, poi x_pinv = A^T u. */
     float* u   = scratch_arena;
     float* r   = u + m;
     float* p   = r + m;
     float* Ap  = p + m;
-    float* tmp = Ap + m; /* dimensione n */
+    float* tmp = Ap + m; /* dimensione img_dim * img_dim */
 
     memset(u, 0, m * sizeof(float));
     memcpy(r, sinogram, m * sizeof(float));
     memcpy(p, sinogram, m * sizeof(float));
 
-    float rs_old = 0.0f;
+    double rs_old = 0.0;
     for (size_t i = 0; i < m; ++i) {
-        rs_old += r[i] * r[i];
+        rs_old += (double)r[i] * (double)r[i];
     }
 
-    for (size_t it = 0; it < max_iters && rs_old > 1e-12f; ++it) {
-        /* Ap = A * (A^T * p) */
+    const double eps_reg = 1e-6;
+    for (size_t it = 0; it < max_iters && rs_old > 1e-14; ++it) {
         radon2d_adjoint_q16_16(p, tmp, img_dim, num_angles, num_rays, cos_q16, sin_q16);
         radon2d_forward_q16_16(tmp, Ap, img_dim, num_angles, num_rays, cos_q16, sin_q16);
 
-        float pAp = 0.0f;
+        double pAp = 0.0;
         for (size_t i = 0; i < m; ++i) {
-            pAp += p[i] * Ap[i];
+            Ap[i] = (float)((double)Ap[i] + eps_reg * (double)p[i]);
+            pAp += (double)p[i] * (double)Ap[i];
         }
-        if (pAp <= 1e-14f) break;
+        if (pAp <= 1e-18) break;
 
-        float alpha = rs_old / pAp;
-        float rs_new = 0.0f;
+        const double alpha = rs_old / pAp;
+        double rs_new = 0.0;
         for (size_t i = 0; i < m; ++i) {
-            u[i] += alpha * p[i];
-            r[i] -= alpha * Ap[i];
-            rs_new += r[i] * r[i];
+            u[i] = (float)((double)u[i] + alpha * (double)p[i]);
+            double ri = (double)r[i] - alpha * (double)Ap[i];
+            r[i] = (float)ri;
+            rs_new += ri * ri;
         }
-        if (rs_new <= 1e-12f) break;
-        float beta = rs_new / rs_old;
+        if (rs_new <= 1e-14) break;
+
+        const double beta = rs_new / rs_old;
         for (size_t i = 0; i < m; ++i) {
-            p[i] = r[i] + beta * p[i];
+            p[i] = (float)((double)r[i] + beta * (double)p[i]);
         }
         rs_old = rs_new;
     }
 
     radon2d_adjoint_q16_16(u, x_pinv, img_dim, num_angles, num_rays, cos_q16, sin_q16);
+}
+
+/* Filtered Back-Projection (FBP) con convoluzione discreta Ram-Lak (ramp filter) 1D per angolo:
+ *   h[0] = 1/4,  h[k] = 0 (k pari != 0),  h[k] = -1 / (pi^2 * k^2) (k dispari)
+ * seguito da retro-proiezione Q16.16 normalizzata per pi / (2 * num_angles). */
+void radon2d_fbp_q16_16(
+    const float* sinogram,
+    float* x_fbp,
+    size_t img_dim,
+    size_t num_angles,
+    size_t num_rays,
+    const int32_t* cos_q16,
+    const int32_t* sin_q16,
+    float* scratch_arena)
+{
+    float* filtered = scratch_arena;
+    const double inv_pi2 = 1.0 / (3.14159265358979323846 * 3.14159265358979323846);
+    const float norm_scale = (num_angles > 0)
+        ? (float)(3.14159265358979323846 / (2.0 * (double)num_angles))
+        : 1.0f;
+
+    for (size_t a = 0; a < num_angles; ++a) {
+        const float* row_in = sinogram + a * num_rays;
+        float* row_out = filtered + a * num_rays;
+        for (size_t r = 0; r < num_rays; ++r) {
+            double acc = 0.25 * (double)row_in[r];
+            for (size_t rp = 0; rp < num_rays; ++rp) {
+                ptrdiff_t k = (ptrdiff_t)r - (ptrdiff_t)rp;
+                if ((k & 1) != 0) {
+                    acc -= (double)row_in[rp] * (inv_pi2 / (double)(k * k));
+                }
+            }
+            row_out[r] = (float)acc * norm_scale;
+        }
+    }
+
+    radon2d_adjoint_q16_16(filtered, x_fbp, img_dim, num_angles, num_rays, cos_q16, sin_q16);
 }
 
 void stream_copy_avx2(const float* src, float* dst, size_t n) {
