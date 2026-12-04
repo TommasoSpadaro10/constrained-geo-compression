@@ -26,9 +26,21 @@ add_library(nn_kernels STATIC
 )
 target_link_libraries(nn_kernels PUBLIC m)
 
-# C++ Neuron & Scientific Engine
-add_library(nn_engine STATIC src/neuron.cpp)
-# NOTE: src/constrained_solver.cpp deve essere creato separatamente
+# Shared library for Python ctypes / PyTorch autograd bridge
+add_library(nn_kernels_shared SHARED
+    src/activation_kernels.c
+    src/space_filling_kernels.c
+    src/implicit_operators_kernels.c
+    src/router_kernels.c
+    src/neural_inference_kernels.c
+)
+target_link_libraries(nn_kernels_shared PUBLIC m)
+
+# C++ Neuron, Constrained Solver & Scientific Engine
+add_library(nn_engine STATIC
+    src/neuron.cpp
+    src/constrained_solver.cpp
+)
 target_link_libraries(nn_engine PUBLIC nn_kernels)
 
 # Main Executable
@@ -40,3 +52,12 @@ enable_testing()
 add_executable(test_milestones tests/test_milestones.cpp)
 target_link_libraries(test_milestones PRIVATE nn_engine)
 add_test(NAME MilestoneVerificationSuite COMMAND test_milestones)
+
+# Milestone 5: Use-Case Benchmarks
+add_executable(bench_tomography benchmarks/01_static_tomography/bench_tomography.cpp)
+target_link_libraries(bench_tomography PRIVATE nn_engine)
+add_test(NAME BenchmarkStaticTomography COMMAND bench_tomography)
+
+add_executable(bench_drone_swarm benchmarks/02_drone_swarm_mapping/bench_drone_swarm.cpp)
+target_link_libraries(bench_drone_swarm PRIVATE nn_engine)
+add_test(NAME BenchmarkDroneSwarmMapping COMMAND bench_drone_swarm)

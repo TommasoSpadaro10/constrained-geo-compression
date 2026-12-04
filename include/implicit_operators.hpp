@@ -53,6 +53,73 @@ public:
             x_out[i] = x_range[i] + (f_y[i] - p_af[i]);
         }
     }
+
+    /* Snodo 4: Exact Euclidean projection onto the L_inf quantization tolerance box
+     *   B_inf(y_center, half_width) = { x : ||A x - y_center||_inf <= half_width }
+     * For tight-frame operators (A A^T = I_M, e.g. SRHT):
+     *   z = A x_in,  z_proj = clamp(z, y_center - half_width, y_center + half_width)
+     *   x_out = x_in + A^+ (z_proj - z)
+     * Guarantees ||A x_out - y_center||_inf <= half_width while letting the neural prior
+     * move freely inside each quantization bin. Zero heap allocations (MemoryArena). */
+    virtual void project_linf_box(
+        std::span<const float> x_in,
+        std::span<const float> y_center,
+        float half_width,
+        std::span<float> x_out,
+        MemoryArena& arena) const
+    {
+        ArenaScope scope(arena);
+        const size_t m = range_dim();
+        const size_t n = domain_dim();
+        auto z     = arena.allocate_span<float>(m, 64);
+        auto dz    = arena.allocate_span<float>(m, 64);
+        auto corr  = arena.allocate_span<float>(n, 64);
+
+        forward(x_in, z, arena);
+        for (size_t i = 0; i < m; ++i) {
+            float lo = y_center[i] - half_width;
+            float hi = y_center[i] + half_width;
+            float z_clamped = std::clamp(z[i], lo, hi);
+            dz[i] = z_clamped - z[i];
+        }
+        pinv(dz, corr, arena);
+        for (size_t i = 0; i < n; ++i) {
+            x_out[i] = x_in[i] + corr[i];
+        }
+    }
+
+    /* Snodo 4: 1-Bit Compressive Sensing sign-consistency half-space projection
+     *   C_1bit = { x : y_signs[i] * (A x)_i >= margin, for all i }
+     * where y_signs[i] in {-1.0f, +1.0f}. */
+    virtual void project_1bit_sign(
+        std::span<const float> x_in,
+        std::span<const float> y_signs,
+        float margin,
+        std::span<float> x_out,
+        MemoryArena& arena) const
+    {
+        ArenaScope scope(arena);
+        const size_t m = range_dim();
+        const size_t n = domain_dim();
+        auto z    = arena.allocate_span<float>(m, 64);
+        auto dz   = arena.allocate_span<float>(m, 64);
+        auto corr = arena.allocate_span<float>(n, 64);
+
+        forward(x_in, z, arena);
+        for (size_t i = 0; i < m; ++i) {
+            float s = (y_signs[i] >= 0.0f) ? 1.0f : -1.0f;
+            float signed_val = s * z[i];
+            if (signed_val < margin) {
+                dz[i] = s * (margin - signed_val);
+            } else {
+                dz[i] = 0.0f;
+            }
+        }
+        pinv(dz, corr, arena);
+        for (size_t i = 0; i < n; ++i) {
+            x_out[i] = x_in[i] + corr[i];
+        }
+    }
 };
 
 /* ==========================================================================

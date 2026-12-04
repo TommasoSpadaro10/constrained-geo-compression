@@ -48,11 +48,46 @@ class ConstrainedUnrolledNet(nn.Module):
         return x
 
 
+
+class ADMMUnrolledNet(nn.Module):
+    """Snodo 3: Primal-Dual / ADMM Unrolled network passing Lagrange multipliers u as an extra channel."""
+
+    def __init__(self, num_steps=3, hidden_channels=16, kernel_size=3, box_min=0.0, box_max=1.0, rho=1.0):
+        super().__init__()
+        self.box_min = box_min
+        self.box_max = box_max
+        self.rho = rho
+        self.blocks = nn.ModuleList()
+        for _ in range(num_steps):
+            self.blocks.append(nn.Sequential(
+                nn.Conv1d(2, hidden_channels, kernel_size, padding=kernel_size // 2),
+                nn.ReLU(),
+                nn.Conv1d(hidden_channels, 1, kernel_size, padding=kernel_size // 2)
+            ))
+        self.null_space_proj = NullSpaceProjection()
+
+    def forward(self, y, A, A_dagger):
+        x = _apply_op(A_dagger, y)
+        z = torch.clamp(x, self.box_min, self.box_max)
+        u = torch.zeros_like(x)
+        for block in self.blocks:
+            v = z - u
+            dual_in = torch.cat([v, u], dim=1)  # (B, 2, N): primal + Lagrange multiplier channel
+            x_nn = v + block(dual_in)
+            x = self.null_space_proj(x_nn, y, A, A_dagger)
+            z = torch.clamp(x + u, self.box_min, self.box_max)
+            u = u + self.rho * (x - z)
+        return x
+
 def export_weights_to_bin(model, filepath):
     """Export model weights to binary format."""
     with open(filepath, 'wb') as f:
         # Write header: magic number, num_blocks, version, weight_size, bias_size
-        f.write(struct.pack('<5I', 0x434E4E57, len(model.blocks), 1, 16, 3))
+        in_ch = model.blocks[0][0].in_channels
+        hid_ch = model.blocks[0][0].out_channels
+        k_sz = model.blocks[0][0].kernel_size[0]
+        ver = 2 if in_ch >= 2 else 1
+        f.write(struct.pack('<5I', 0x434E4E57, len(model.blocks), ver, hid_ch, k_sz))
         
         for block in model.blocks:
             # Extract weights and biases from first Conv1d (block[0])
