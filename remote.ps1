@@ -45,7 +45,7 @@ function Invoke-SyncToServer {
 
 function Invoke-RemoteBash([string]$Script) {
     $clean = $Script -replace "`r", ""
-    $clean | ssh -o BatchMode=yes $RemoteHost "bash -se"
+    $clean | ssh -o BatchMode=yes $RemoteHost "tr -d '\r' | bash -se"
     if ($LASTEXITCODE -ne 0) { throw "Remote command failed with exit code $LASTEXITCODE" }
 }
 
