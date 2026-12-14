@@ -2,7 +2,9 @@
 #include "neural_inference_kernels.h"
 #include "implicit_operators_kernels.h"
 
+#ifdef __AVX2__
 #include <immintrin.h>
+#endif
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -21,18 +23,16 @@ void epilogue_fusion_avx2(
     float* x_out,
     size_t size)
 {
-    const __m256 vzero = _mm256_setzero_ps();
-    const bool aligned_out = ((reinterpret_cast<uintptr_t>(x_out) & 31u) == 0u);
     size_t i = 0;
-
+#ifdef __AVX2__
+    const bool aligned_out = ((reinterpret_cast<uintptr_t>(x_out) & 31u) == 0u);
     if (aligned_out) {
         for (; i + 8 <= size; i += 8) {
             __m256 vr = _mm256_loadu_ps(x_range + i);
             __m256 vn = _mm256_loadu_ps(x_neural + i);
             __m256 va = _mm256_loadu_ps(a_dagger_out + i);
             __m256 res = _mm256_sub_ps(_mm256_add_ps(vr, vn), va);
-            __m256 pocs = _mm256_max_ps(res, vzero);
-            _mm256_stream_ps(x_out + i, pocs);
+            _mm256_stream_ps(x_out + i, res);
         }
         _mm_sfence();
     } else {
@@ -41,70 +41,16 @@ void epilogue_fusion_avx2(
             __m256 vn = _mm256_loadu_ps(x_neural + i);
             __m256 va = _mm256_loadu_ps(a_dagger_out + i);
             __m256 res = _mm256_sub_ps(_mm256_add_ps(vr, vn), va);
-            __m256 pocs = _mm256_max_ps(res, vzero);
-            _mm256_storeu_ps(x_out + i, pocs);
+            _mm256_storeu_ps(x_out + i, res);
         }
     }
-
+#endif
     for (; i < size; ++i) {
-        float res = x_range[i] + x_neural[i] - a_dagger_out[i];
-        x_out[i] = (res > 0.0f) ? res : 0.0f;
+        x_out[i] = x_range[i] + x_neural[i] - a_dagger_out[i];
     }
 }
 
 namespace nn {
-
-static inline void residual_add_avx2(const float* a, const float* b, float* out, size_t n) {
-    size_t i = 0;
-    for (; i + 8 <= n; i += 8) {
-        __m256 va = _mm256_loadu_ps(a + i);
-        __m256 vb = _mm256_loadu_ps(b + i);
-        _mm256_storeu_ps(out + i, _mm256_add_ps(va, vb));
-    }
-    for (; i < n; ++i) {
-        out[i] = a[i] + b[i];
-    }
-}
-
-static inline void vec_sub_avx2(const float* a, const float* b, float* out, size_t n) {
-    size_t i = 0;
-    for (; i + 8 <= n; i += 8) {
-        __m256 va = _mm256_loadu_ps(a + i);
-        __m256 vb = _mm256_loadu_ps(b + i);
-        _mm256_storeu_ps(out + i, _mm256_sub_ps(va, vb));
-    }
-    for (; i < n; ++i) {
-        out[i] = a[i] - b[i];
-    }
-}
-
-static inline void admm_z_u_update_avx2(
-    const float* x,
-    float* z,
-    float* u,
-    size_t n,
-    float box_min,
-    float box_max,
-    float rho)
-{
-    const __m256 vmin = _mm256_set1_ps(box_min);
-    const __m256 vmax = _mm256_set1_ps(box_max);
-    const __m256 vrho = _mm256_set1_ps(rho);
-    size_t i = 0;
-    for (; i + 8 <= n; i += 8) {
-        __m256 vx = _mm256_loadu_ps(x + i);
-        __m256 vu = _mm256_loadu_ps(u + i);
-        __m256 vz = _mm256_min_ps(_mm256_max_ps(_mm256_add_ps(vx, vu), vmin), vmax);
-        __m256 vu_new = _mm256_fmadd_ps(vrho, _mm256_sub_ps(vx, vz), vu);
-        _mm256_storeu_ps(z + i, vz);
-        _mm256_storeu_ps(u + i, vu_new);
-    }
-    for (; i < n; ++i) {
-        float zi = std::clamp(x[i] + u[i], box_min, box_max);
-        z[i] = zi;
-        u[i] = u[i] + rho * (x[i] - zi);
-    }
-}
 
 UnrolledWeights::~UnrolledWeights() {
     release_mmap();
@@ -156,7 +102,7 @@ UnrolledWeights& UnrolledWeights::operator=(UnrolledWeights&& other) noexcept {
 }
 
 void UnrolledWeights::parse_buffer(const uint8_t* data, size_t size_bytes) {
-    if (size_bytes < 5 * sizeof(uint32_t)) {
+    if (!data || size_bytes < 5 * sizeof(uint32_t)) {
         throw std::runtime_error("UnrolledWeights: buffer too small for CNNW header.");
     }
     uint32_t hdr[5];
@@ -165,28 +111,52 @@ void UnrolledWeights::parse_buffer(const uint8_t* data, size_t size_bytes) {
         throw std::runtime_error("UnrolledWeights: invalid magic number (expected CNNW).");
     }
 
-    num_blocks_      = hdr[1];
-    version_         = hdr[2];
-    hidden_channels_ = hdr[3];
-    kernel_size_     = hdr[4];
+    const uint32_t num_blocks      = hdr[1];
+    const uint32_t version         = hdr[2];
+    const uint32_t hidden_channels = hdr[3];
+    const uint32_t kernel_size     = hdr[4];
+
+    if (version < 1u || version > 4u) {
+        throw std::runtime_error("UnrolledWeights: invalid CNNW version (expected 1..4).");
+    }
+    if (num_blocks < 1u || num_blocks > 1024u) {
+        throw std::runtime_error("UnrolledWeights: invalid num_blocks (expected 1..1024).");
+    }
+    if (hidden_channels < 1u || hidden_channels > 4096u) {
+        throw std::runtime_error("UnrolledWeights: invalid hidden_channels (expected 1..4096).");
+    }
+    if (kernel_size < 1u || (kernel_size % 2u == 0u) || kernel_size > 63u) {
+        throw std::runtime_error("UnrolledWeights: invalid kernel_size (expected odd integer in 1..63).");
+    }
 
     // v1: 1D IC=1 | v2: 1D IC=2 | v3: 2D IC=1 | v4: 2D IC=2
-    spatial_dims_ = (version_ >= 3u) ? 2u : 1u;
-    in_channels_  = (version_ == 2u || version_ == 4u) ? 2u : 1u;
+    const uint32_t spatial_dims = (version >= 3u) ? 2u : 1u;
+    const uint32_t in_channels  = (version == 2u || version == 4u) ? 2u : 1u;
 
-    const size_t k_elems  = (spatial_dims_ == 2u)
-        ? static_cast<size_t>(kernel_size_) * kernel_size_
-        : static_cast<size_t>(kernel_size_);
-    const size_t w1_elems = static_cast<size_t>(hidden_channels_) * in_channels_ * k_elems;
-    const size_t b1_elems = static_cast<size_t>(hidden_channels_);
-    const size_t w2_elems = static_cast<size_t>(hidden_channels_) * k_elems;
+    const size_t k_elems  = (spatial_dims == 2u)
+        ? static_cast<size_t>(kernel_size) * kernel_size
+        : static_cast<size_t>(kernel_size);
+    const size_t w1_elems = static_cast<size_t>(hidden_channels) * in_channels * k_elems;
+    const size_t b1_elems = static_cast<size_t>(hidden_channels);
+    const size_t w2_elems = static_cast<size_t>(hidden_channels) * k_elems;
     const size_t b2_elems = 1;
     const size_t block_floats = w1_elems + b1_elems + w2_elems + b2_elems;
-    const size_t expected_bytes = sizeof(hdr) + static_cast<size_t>(num_blocks_) * block_floats * sizeof(float);
+
+    if (block_floats > (SIZE_MAX - sizeof(hdr)) / (static_cast<size_t>(num_blocks) * sizeof(float))) {
+        throw std::runtime_error("UnrolledWeights: CNNW payload size overflow.");
+    }
+    const size_t expected_bytes = sizeof(hdr) + static_cast<size_t>(num_blocks) * block_floats * sizeof(float);
 
     if (size_bytes < expected_bytes) {
         throw std::runtime_error("UnrolledWeights: truncated weights file.");
     }
+
+    num_blocks_      = num_blocks;
+    version_         = version;
+    hidden_channels_ = hidden_channels;
+    kernel_size_     = kernel_size;
+    spatial_dims_    = spatial_dims;
+    in_channels_     = in_channels;
 
     blocks_.clear();
     blocks_.reserve(num_blocks_);
@@ -235,6 +205,12 @@ UnrolledWeights UnrolledWeights::make_random(
     uint32_t in_channels,
     uint32_t spatial_dims)
 {
+    if (num_blocks < 1u || num_blocks > 1024u ||
+        hidden_channels < 1u || hidden_channels > 4096u ||
+        kernel_size < 1u || (kernel_size % 2u == 0u) || kernel_size > 63u) {
+        throw std::runtime_error("UnrolledWeights::make_random: invalid dimensions.");
+    }
+
     const uint32_t sdim = (spatial_dims >= 2u) ? 2u : 1u;
     const uint32_t ic   = (in_channels >= 2u) ? 2u : 1u;
     uint32_t ver = 1u;
@@ -247,7 +223,7 @@ UnrolledWeights UnrolledWeights::make_random(
                               + static_cast<size_t>(hidden_channels)
                               + static_cast<size_t>(hidden_channels) * k_elems
                               + 1ull;
-    const size_t total_bytes = 5 * sizeof(uint32_t) + num_blocks * block_floats * sizeof(float);
+    const size_t total_bytes = 5 * sizeof(uint32_t) + static_cast<size_t>(num_blocks) * block_floats * sizeof(float);
 
     UnrolledWeights w;
     w.owned_buf_.resize(total_bytes);
@@ -323,6 +299,12 @@ void ConstrainedSolver::solve(
     if (y.size() != op.range_dim() || x_out.size() != n) {
         throw std::invalid_argument("ConstrainedSolver::solve dimension mismatch.");
     }
+    if (cfg.use_box_constraint && cfg.box_min > cfg.box_max) {
+        throw std::invalid_argument("ConstrainedSolver::solve invalid box bounds (box_min > box_max).");
+    }
+    if (cfg.use_admm && !(cfg.admm_rho > 0.0f && std::isfinite(cfg.admm_rho))) {
+        throw std::invalid_argument("ConstrainedSolver::solve admm_rho must be finite and > 0.");
+    }
 
     ArenaScope scope(arena);
     auto x_range = arena.allocate_span<float>(n, 64);
@@ -359,13 +341,13 @@ void ConstrainedSolver::solve(
         auto dual_in = (IC == 2u) ? arena.allocate_span<float>(2 * n, 64) : std::span<float>{};
 
         for (const auto& blk : weights_.blocks()) {
-            vec_sub_avx2(z_cur.data(), u_cur.data(), v_arg.data(), n);
+            detail::vec_sub_avx2(z_cur.data(), u_cur.data(), v_arg.data(), n);
             eval_block(blk, v_arg.data(), u_cur.data(), dual_in.data(), hidden.data(), delta.data(), n, cfg);
-            residual_add_avx2(v_arg.data(), delta.data(), x_nn.data(), n);
+            detail::residual_add_avx2(v_arg.data(), delta.data(), x_nn.data(), n);
             project_measurements(x_nn, x_cur);
 
             if (cfg.use_box_constraint) {
-                admm_z_u_update_avx2(x_cur.data(), z_cur.data(), u_cur.data(), n, cfg.box_min, cfg.box_max, cfg.admm_rho);
+                detail::admm_z_u_update_avx2(x_cur.data(), z_cur.data(), u_cur.data(), n, cfg.box_min, cfg.box_max);
             } else {
                 std::memcpy(z_cur.data(), x_cur.data(), n * sizeof(float));
             }
@@ -382,7 +364,7 @@ void ConstrainedSolver::solve(
     auto dual_in = (IC == 2u) ? arena.allocate_span<float>(2 * n, 64) : std::span<float>{};
     for (const auto& blk : weights_.blocks()) {
         eval_block(blk, x_cur.data(), nullptr, dual_in.data(), hidden.data(), delta.data(), n, cfg);
-        residual_add_avx2(x_cur.data(), delta.data(), x_nn.data(), n);
+        detail::residual_add_avx2(x_cur.data(), delta.data(), x_nn.data(), n);
         project_measurements(x_nn, x_cur);
 
         if (cfg.use_box_constraint) {

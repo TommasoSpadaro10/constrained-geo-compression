@@ -23,6 +23,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$TarExe = if (Test-Path "$env:SystemRoot\System32\tar.exe") { "$env:SystemRoot\System32\tar.exe" } else { "tar" }
 
 function Invoke-SyncToServer {
     Write-Host "[remote] Syncing workspace sources -> ${RemoteHost}:${RemoteDir} ..." -ForegroundColor Cyan
@@ -32,7 +33,7 @@ function Invoke-SyncToServer {
             Where-Object { Test-Path $_ }
         $tmpTar = Join-Path $env:TEMP ("cgc_sync_" + [guid]::NewGuid().ToString("N") + ".tgz")
         try {
-            tar -czf $tmpTar $items
+            & $TarExe -czf $tmpTar $items
             cmd /c "ssh -o BatchMode=yes $RemoteHost ""tar -xzf - -C $RemoteDir"" < ""$tmpTar"""
             if ($LASTEXITCODE -ne 0) { throw "SSH tar sync failed with exit code $LASTEXITCODE" }
         } finally {
@@ -108,8 +109,9 @@ python3 python/train_unrolled.py
         try {
             $tmpModels = Join-Path $env:TEMP ("cgc_models_" + [guid]::NewGuid().ToString("N") + ".tgz")
             try {
-                cmd /c "ssh -n -o BatchMode=yes $RemoteHost ""cd $RemoteDir && tar -czf - models"" > ""$tmpModels"""
-                tar -xzf $tmpModels
+                cmd /c "ssh -n -o BatchMode=yes $RemoteHost ""cd '$RemoteDir' && tar -czf - models"" > ""$tmpModels"""
+                if ($LASTEXITCODE -ne 0) { throw "SSH models fetch failed with exit code $LASTEXITCODE" }
+                & $TarExe -xzf $tmpModels
             } finally {
                 if (Test-Path $tmpModels) { Remove-Item -Force $tmpModels }
             }

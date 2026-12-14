@@ -54,6 +54,8 @@ static std::string format_flags(uint16_t flags) {
     if (flags & nn::OPERATOR_CS_HADAMARD) s += "CS_HADAMARD | ";
     if (flags & nn::OPERATOR_RADON) s += "RADON | ";
     if (flags & nn::QUANT_INT8) s += "INT8 | ";
+    if (flags & nn::QUANT_INT4) s += "INT4 | ";
+    if (flags & nn::QUANT_1BIT) s += "1BIT | ";
     if (flags & nn::CONSTRAINT_POCS) s += "POCS | ";
     if (flags & nn::RECON_CG) s += "CG | ";
     if (!s.empty()) {
@@ -138,12 +140,7 @@ int main() {
         {
             nn::ArenaScope scope(arena);
             auto t_start = std::chrono::high_resolution_clock::now();
-            if (header.flags & nn::CONSTRAINT_POCS) {
-                // Implementazione temporanea per testing
-                nn::AdaptiveCompressionDecoder::decode(header, payload, reconstructed, arena);
-            } else {
-                nn::AdaptiveCompressionDecoder::decode(header, payload, reconstructed, arena);
-            }
+            nn::AdaptiveCompressionDecoder::decode(header, payload, reconstructed, arena);
             auto t_end = std::chrono::high_resolution_clock::now();
             latency_us = std::chrono::duration_cast<std::chrono::microseconds>(t_end - t_start).count();
         }

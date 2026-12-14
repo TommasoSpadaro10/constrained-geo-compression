@@ -2,14 +2,19 @@
 #include <iostream>
 #include <vector>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <cassert>
 #include <random>
 #include <chrono>
 #include <iomanip>
+#include <limits>
+#include <stdexcept>
 #include <immintrin.h>
 
 #include "memory_arena.hpp"
+#include "activation_kernels.h"
+#include "router_kernels.h"
 #include "space_filling_kernels.h"
 #include "implicit_operators_kernels.h"
 #include "implicit_operators.hpp"
@@ -458,8 +463,22 @@ static void test_hard_constraint_invariance() {
 
         srht.forward(x_true, y, arena);
 
-        // A) Test with mmap-loaded weights from disk
-        nn::UnrolledWeights w_mmap = (std::ifstream("weights/unrolled_weights.bin").good() ? nn::UnrolledWeights::load_mmap("weights/unrolled_weights.bin") : nn::UnrolledWeights::load_mmap("../weights/unrolled_weights.bin"));
+        // A) Test with mmap-loaded weights from disk (models/ first, legacy weights/ fallback, random fallback on clean clone)
+        auto load_primary_weights = []() -> nn::UnrolledWeights {
+            const char* candidates[] = {
+                "models/unrolled_weights.bin",
+                "../models/unrolled_weights.bin",
+                "weights/unrolled_weights.bin",
+                "../weights/unrolled_weights.bin"
+            };
+            for (const char* path : candidates) {
+                if (std::ifstream(path).good()) {
+                    return nn::UnrolledWeights::load_mmap(path);
+                }
+            }
+            return nn::UnrolledWeights::make_random(3, 16, 3, 42, 0.1f);
+        };
+        nn::UnrolledWeights w_mmap = load_primary_weights();
         nn::ConstrainedSolver solver_mmap(w_mmap);
         solver_mmap.solve(srht, y, x_hat, arena);
         srht.forward(x_hat, Ax_hat, arena);
@@ -882,11 +901,18 @@ static void test_adaptive_compression_pipeline_end_to_end() {
             nn::AdaptiveCompressionDecoder::decode(header, payload, reconstructed, arena);
 
             float diff_sum = 0.0f;
+            float input_energy = 0.0f;
+            float rec_energy = 0.0f;
             for (size_t i = 0; i < n; ++i) {
                 float d = reconstructed[i] - input[i];
                 diff_sum += d * d;
+                input_energy += input[i] * input[i];
+                rec_energy += reconstructed[i] * reconstructed[i];
             }
-            check_true(diff_sum >= 0.0f, "CS Hadamard reconstruction consistency");
+            check_true(std::isfinite(diff_sum) && std::isfinite(rec_energy),
+                       "CS Hadamard reconstruction finite error and energy");
+            check_true(rec_energy > 0.05f * input_energy && diff_sum < input_energy,
+                       "CS Hadamard reconstruction non-zero signal energy and bounded error");
         }
 
         // B. CS Hadamard con quantizzazione INT8
@@ -1177,11 +1203,11 @@ static void test_snodo4_quantization_tolerance_box() {
                              + 0.15f * std::cos(2.0f * 3.14159265f * 7.0f * t);
         }
 
-        // Load trained weights (from models/unrolled_weights.bin or fallback)
+        // Load trained INT4 QAT weights (from models/unrolled_int4_qat.bin or fallback)
         nn::UnrolledWeights weights = std::ifstream("models/unrolled_int4_qat.bin").good()
-            ? nn::UnrolledWeights::load_mmap("models/unrolled_weights.bin")
+            ? nn::UnrolledWeights::load_mmap("models/unrolled_int4_qat.bin")
             : (std::ifstream("../models/unrolled_int4_qat.bin").good()
-                ? nn::UnrolledWeights::load_mmap("../models/unrolled_weights.bin")
+                ? nn::UnrolledWeights::load_mmap("../models/unrolled_int4_qat.bin")
                 : nn::UnrolledWeights::make_random(3, 16, 3, 42, 0.1f));
         nn::ConstrainedSolver solver(weights);
 
@@ -1474,6 +1500,782 @@ static void test_snodo5_2d_cnn_and_fbp() {
     check_true(arena.used() == used_before, "Snodo 5 & 2D-CNN zero MemoryArena leak");
 }
 
+/* 17. Audit Regressions, Dual SIMD Parity, Mathematical Invariants & Security Edge Cases */
+static void test_audit_regressions_and_invariants() {
+    nn::MemoryArena arena(16 * 1024 * 1024, 64);
+    const size_t used_root = arena.used();
+
+    // =========================================================================
+    // 1. Complete Dual-Implementation Scalar vs AVX2 Parity
+    // =========================================================================
+    {
+        nn::ArenaScope scope(arena);
+        std::mt19937 rng(2026);
+        std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+
+        // 1a. linear_forward_scalar vs linear_forward_avx2 (in_features=77: 32-wide 4-acc + 8-wide + 5 tail)
+        {
+            constexpr size_t IN_F  = 77;
+            constexpr size_t OUT_F = 11;
+            auto x      = arena.allocate_span<float>(IN_F, 64);
+            auto w      = arena.allocate_span<float>(OUT_F * IN_F, 64);
+            auto b      = arena.allocate_span<float>(OUT_F, 64);
+            auto out_sc = arena.allocate_span<float>(OUT_F, 64);
+            auto out_av = arena.allocate_span<float>(OUT_F, 64);
+            for (auto& v : x) v = dist(rng);
+            for (auto& v : w) v = dist(rng);
+            for (auto& v : b) v = dist(rng);
+
+            linear_forward_scalar(x.data(), w.data(), b.data(), out_sc.data(), IN_F, OUT_F);
+            linear_forward_avx2(x.data(), w.data(), b.data(), out_av.data(), IN_F, OUT_F);
+
+            float max_diff = 0.0f;
+            for (size_t i = 0; i < OUT_F; ++i) {
+                max_diff = std::max(max_diff, std::abs(out_sc[i] - out_av[i]));
+            }
+            check_true(max_diff < 1e-5f, "Parity: linear_forward_scalar vs linear_forward_avx2 (in_features=77)");
+
+            auto r_sc = arena.allocate_span<float>(IN_F, 64);
+            auto r_av = arena.allocate_span<float>(IN_F, 64);
+            std::memcpy(r_sc.data(), x.data(), IN_F * sizeof(float));
+            std::memcpy(r_av.data(), x.data(), IN_F * sizeof(float));
+            relu_epilogue_scalar(r_sc.data(), IN_F);
+            relu_epilogue_avx2(r_av.data(), IN_F);
+            check_true(std::memcmp(r_sc.data(), r_av.data(), IN_F * sizeof(float)) == 0,
+                       "Parity: relu_epilogue_scalar vs relu_epilogue_avx2 (length=77)");
+        }
+
+        // 1b. conv1d_forward_scalar vs conv1d_forward_avx2 (IC=3, OC=6, K=3, L=29)
+        {
+            constexpr size_t IC = 3, OC = 6, K = 3, L = 29;
+            auto x      = arena.allocate_span<float>(IC * L, 64);
+            auto w      = arena.allocate_span<float>(OC * IC * K, 64);
+            auto b      = arena.allocate_span<float>(OC, 64);
+            auto out_sc = arena.allocate_span<float>(OC * L, 64);
+            auto out_av = arena.allocate_span<float>(OC * L, 64);
+            for (auto& v : x) v = dist(rng);
+            for (auto& v : w) v = dist(rng);
+            for (auto& v : b) v = dist(rng);
+
+            conv1d_forward_scalar(x.data(), w.data(), b.data(), out_sc.data(), IC, OC, K, L);
+            conv1d_forward_avx2(x.data(), w.data(), b.data(), out_av.data(), IC, OC, K, L);
+
+            float max_diff = 0.0f;
+            for (size_t i = 0; i < OC * L; ++i) {
+                max_diff = std::max(max_diff, std::abs(out_sc[i] - out_av[i]));
+            }
+            check_true(max_diff < 1e-5f, "Parity: conv1d_forward_scalar vs conv1d_forward_avx2 (IC=3, OC=6, K=3, L=29)");
+        }
+
+        // 1c. conv2d_forward_scalar vs conv2d_forward_avx2 (IC=2, OC=5, K=3, H=11, W=21)
+        {
+            constexpr size_t IC = 2, OC = 5, K = 3, H = 11, W = 21;
+            auto x      = arena.allocate_span<float>(IC * H * W, 64);
+            auto w      = arena.allocate_span<float>(OC * IC * K * K, 64);
+            auto b      = arena.allocate_span<float>(OC, 64);
+            auto out_sc = arena.allocate_span<float>(OC * H * W, 64);
+            auto out_av = arena.allocate_span<float>(OC * H * W, 64);
+            for (auto& v : x) v = dist(rng);
+            for (auto& v : w) v = dist(rng);
+            for (auto& v : b) v = dist(rng);
+
+            conv2d_forward_scalar(x.data(), w.data(), b.data(), out_sc.data(), IC, OC, K, K, H, W);
+            conv2d_forward_avx2(x.data(), w.data(), b.data(), out_av.data(), IC, OC, K, K, H, W);
+
+            float max_diff = 0.0f;
+            for (size_t i = 0; i < OC * H * W; ++i) {
+                max_diff = std::max(max_diff, std::abs(out_sc[i] - out_av[i]));
+            }
+            check_true(max_diff < 1e-5f, "Parity: conv2d_forward_scalar vs conv2d_forward_avx2 (IC=2, OC=5, K=3, H=11, W=21)");
+        }
+
+        // 1d. kernel_autocorrelation_hurst_scalar vs decision on high DC-offset signal & constant signal
+        {
+            constexpr size_t LEN = 2101; // > 2048 chunk flush + non-multiple-of-8 scalar tail
+            auto dc_sig = arena.allocate_span<float>(LEN, 64);
+            for (size_t i = 0; i < LEN; ++i) {
+                dc_sig[i] = 10000.0f + 0.5f * std::sin(0.2f * static_cast<float>(i));
+            }
+            BlockAnalyticsMetrics m_sc{}, m_av{};
+            kernel_autocorrelation_hurst_scalar(dc_sig.data(), LEN, &m_sc);
+            kernel_autocorrelation_hurst_decision(dc_sig.data(), LEN, &m_av);
+
+            check_true(std::isfinite(m_sc.autocorrelation) && std::isfinite(m_av.autocorrelation),
+                       "Autocorrelation finite on high DC-offset signal");
+            check_true(std::abs(m_sc.autocorrelation - m_av.autocorrelation) < 1e-4 &&
+                       std::abs(m_sc.hurst_exponent - m_av.hurst_exponent) < 1e-4,
+                       "Parity: kernel_autocorrelation_hurst_scalar vs decision on high DC-offset signal");
+            check_true(m_sc.autocorrelation > 0.8 && m_av.autocorrelation > 0.8,
+                       "High DC-offset sine preserves autocorrelation > 0.8 (no fp32 variance cancellation)");
+
+            std::vector<float> cst(137, 42.0f);
+            BlockAnalyticsMetrics mc_sc{}, mc_av{};
+            kernel_autocorrelation_hurst_scalar(cst.data(), cst.size(), &mc_sc);
+            kernel_autocorrelation_hurst_decision(cst.data(), cst.size(), &mc_av);
+            check_true(std::isfinite(mc_sc.autocorrelation) && mc_sc.autocorrelation == 0.0 &&
+                       std::isfinite(mc_sc.hurst_exponent)  && mc_sc.hurst_exponent  == 0.0 &&
+                       std::isfinite(mc_av.autocorrelation) && mc_av.autocorrelation == 0.0 &&
+                       std::isfinite(mc_av.hurst_exponent)  && mc_av.hurst_exponent  == 0.0,
+                       "Constant signal (var == 0) yields finite 0.0 autocorrelation and Hurst");
+        }
+
+        // 1e. kernel_spectral_gini_scalar vs decision on sparse 3D map (mostly zero sub-blocks) and size=64 < 256
+        {
+            constexpr size_t VOL_N = 16 * 16 * 16; // 16 blocks of 256
+            auto sparse_vol = arena.allocate_span<float>(VOL_N, 64);
+            std::fill(sparse_vol.begin(), sparse_vol.end(), 0.0f);
+            // Activate only 2 of the 16 sub-blocks with pure DC (1 active FWHT bin -> Gini ~ 0.996)
+            for (size_t i = 0; i < 256; ++i) {
+                sparse_vol[2 * 256 + i]  = 3.5f;
+                sparse_vol[11 * 256 + i] = 2.0f;
+            }
+            BlockAnalyticsMetrics g_sc{}, g_av{};
+            kernel_spectral_gini_scalar(sparse_vol.data(), VOL_N, &g_sc);
+            kernel_spectral_gini_decision(sparse_vol.data(), VOL_N, &g_av);
+            check_true(std::abs(g_sc.spectral_gini - g_av.spectral_gini) < 1e-5,
+                       "Parity: kernel_spectral_gini_scalar vs decision on sparse 3D volume");
+            check_true(g_av.spectral_gini > 0.90,
+                       "Sparse 3D volume zero sub-blocks do not dilute Spectral Gini to 0");
+
+            std::vector<float> short_blk(64, 0.0f);
+            for (size_t i = 0; i < 64; ++i) short_blk[i] = 1.5f;
+            BlockAnalyticsMetrics gs_sc{}, gs_av{};
+            kernel_spectral_gini_scalar(short_blk.data(), short_blk.size(), &gs_sc);
+            kernel_spectral_gini_decision(short_blk.data(), short_blk.size(), &gs_av);
+            check_true(std::abs(gs_sc.spectral_gini - gs_av.spectral_gini) < 1e-5 && gs_av.spectral_gini > 0.70,
+                       "Parity: kernel_spectral_gini_scalar vs decision on short block (size=64 < 256)");
+        }
+
+        // 1f. kernel_structure_tensor_anisotropy_scalar vs decision (2D & 3D with non-multiple-of-8 widths)
+        {
+            constexpr size_t DX2 = 21, DY2 = 13, DZ2 = 1;
+            std::vector<float> img2d(DX2 * DY2);
+            for (size_t y = 0; y < DY2; ++y) {
+                for (size_t x = 0; x < DX2; ++x) {
+                    img2d[y * DX2 + x] = 2.5f * static_cast<float>(x) + 0.25f * static_cast<float>(y);
+                }
+            }
+            BlockAnalyticsMetrics st2_sc{}, st2_av{};
+            kernel_structure_tensor_anisotropy_scalar(img2d.data(), DX2, DY2, DZ2, &st2_sc);
+            kernel_structure_tensor_anisotropy_decision(img2d.data(), DX2, DY2, DZ2, &st2_av);
+            check_true(std::abs(st2_sc.structure_tensor_anisotropy - st2_av.structure_tensor_anisotropy) < 1e-5 &&
+                       st2_av.structure_tensor_anisotropy > 0.80,
+                       "Parity: kernel_structure_tensor_anisotropy 2D scalar vs decision");
+
+            constexpr size_t DX3 = 19, DY3 = 11, DZ3 = 7;
+            std::vector<float> vol3d(DX3 * DY3 * DZ3);
+            for (size_t z = 0; z < DZ3; ++z) {
+                for (size_t y = 0; y < DY3; ++y) {
+                    for (size_t x = 0; x < DX3; ++x) {
+                        vol3d[(z * DY3 + y) * DX3 + x] =
+                            3.0f * static_cast<float>(x) - 0.4f * static_cast<float>(y) + 0.15f * static_cast<float>(z);
+                    }
+                }
+            }
+            BlockAnalyticsMetrics st3_sc{}, st3_av{};
+            kernel_structure_tensor_anisotropy_scalar(vol3d.data(), DX3, DY3, DZ3, &st3_sc);
+            kernel_structure_tensor_anisotropy_decision(vol3d.data(), DX3, DY3, DZ3, &st3_av);
+            check_true(std::abs(st3_sc.structure_tensor_anisotropy - st3_av.structure_tensor_anisotropy) < 1e-5 &&
+                       st3_av.structure_tensor_anisotropy > 0.75,
+                       "Parity: kernel_structure_tensor_anisotropy 3D scalar vs decision");
+        }
+
+        // 1g. activation_kernels.h: GELU +/-INF/NaN, Softmax NaN/+INF/-INF, dot_product (n=77)
+        {
+            const float pos_inf = std::numeric_limits<float>::infinity();
+            const float neg_inf = -std::numeric_limits<float>::infinity();
+            const float qnan    = std::numeric_limits<float>::quiet_NaN();
+
+            check_true(gelu_kernel(neg_inf) == 0.0f && !std::isnan(gelu_kernel(neg_inf)),
+                       "gelu_kernel(-INFINITY) == 0.0f");
+            check_true(std::isinf(gelu_kernel(pos_inf)) && gelu_kernel(pos_inf) > 0.0f,
+                       "gelu_kernel(+INFINITY) == +INFINITY");
+            check_true(std::isnan(gelu_kernel(qnan)),
+                       "gelu_kernel(NAN) is NaN");
+
+            float sm_nan_in[4] = {1.0f, qnan, -2.0f, 3.0f};
+            float sm_out[4]    = {0.0f, 0.0f, 0.0f, 0.0f};
+            softmax_array_kernel(sm_nan_in, sm_out, 4);
+            check_true(std::isnan(sm_out[0]) && std::isnan(sm_out[1]) &&
+                       std::isnan(sm_out[2]) && std::isnan(sm_out[3]),
+                       "softmax_array_kernel propagates NaN cleanly");
+
+            float sm_pinf_in[4] = {-1.0f, pos_inf, 5.0f, 0.0f};
+            softmax_array_kernel(sm_pinf_in, sm_out, 4);
+            check_true(sm_out[1] == 1.0f && sm_out[0] == 0.0f && sm_out[2] == 0.0f && sm_out[3] == 0.0f,
+                       "softmax_array_kernel single +INFINITY yields one-hot 1.0f");
+
+            float sm_2inf_in[4] = {pos_inf, 1.0f, pos_inf, 0.0f};
+            softmax_array_kernel(sm_2inf_in, sm_out, 4);
+            check_true(std::isnan(sm_out[0]) && std::isnan(sm_out[2]),
+                       "softmax_array_kernel multiple +INFINITY yields NaN");
+
+            float sm_ninf_in[4] = {neg_inf, neg_inf, neg_inf, neg_inf};
+            softmax_array_kernel(sm_ninf_in, sm_out, 4);
+            for (int j = 0; j < 4; ++j) {
+                check_true(std::isfinite(sm_out[j]) && std::abs(sm_out[j] - 0.25f) < 1e-6f,
+                           "softmax_array_kernel all -INFINITY yields finite uniform 1/n");
+            }
+
+            constexpr size_t DP_N = 77;
+            auto va = arena.allocate_span<float>(DP_N, 64);
+            auto vb = arena.allocate_span<float>(DP_N, 64);
+            for (size_t i = 0; i < DP_N; ++i) {
+                va[i] = dist(rng);
+                vb[i] = dist(rng);
+            }
+            float dp_sc = dot_product_scalar(va.data(), vb.data(), DP_N);
+            float dp_av = dot_product_kernel(va.data(), vb.data(), DP_N);
+            check_true(std::abs(dp_sc - dp_av) < 1e-5f,
+                       "Parity: dot_product_scalar vs dot_product_kernel (n=77)");
+        }
+
+        // 1h. hilbert2d_xy2d_scalar(0, 0, 0) == 0 (bits == 0 shift UB regression)
+        {
+            uint32_t hx = 99u, hy = 99u;
+            check_true(hilbert2d_xy2d_scalar(0, 0, 0) == 0u && hilbert2d_xy2d_lut(0, 0, 0) == 0u,
+                       "hilbert2d_xy2d_scalar/lut(bits=0, 0, 0) == 0");
+            hilbert2d_d2xy_scalar(0, 0, &hx, &hy);
+            check_true(hx == 0u && hy == 0u, "hilbert2d_d2xy_scalar(bits=0) -> (0, 0)");
+        }
+    }
+
+    // =========================================================================
+    // 2. MemoryArena Safety & Virtual Alignment
+    // =========================================================================
+    {
+        nn::MemoryArena small_align_arena(4096, 32);
+        void* p_prefix = small_align_arena.allocate_bytes(12, 4);
+        void* p64      = small_align_arena.allocate_bytes(64, 64);
+        void* p_mid    = small_align_arena.allocate_bytes(20, 4);
+        void* p128     = small_align_arena.allocate_bytes(128, 128);
+        (void)p_prefix;
+        (void)p_mid;
+
+        check_true((reinterpret_cast<uintptr_t>(p64) & 63u) == 0u,
+                   "MemoryArena(4096, 32) honors alignment=64 virtual address");
+        check_true((reinterpret_cast<uintptr_t>(p128) & 127u) == 0u,
+                   "MemoryArena(4096, 32) honors alignment=128 virtual address");
+
+        nn::MemoryArena zero_arena(0, 64);
+        check_true(zero_arena.capacity() >= 64u && zero_arena.used() == 0u,
+                   "MemoryArena(0, 64) initializes cleanly without failure");
+
+        const size_t used_before_bad = small_align_arena.used();
+        bool caught_mul_overflow = false;
+        try {
+            float* bad_f = small_align_arena.allocate<float>(SIZE_MAX / 2);
+            (void)bad_f;
+        } catch (const std::bad_alloc&) {
+            caught_mul_overflow = true;
+        }
+        check_true(caught_mul_overflow && small_align_arena.used() == used_before_bad,
+                   "MemoryArena::allocate<float>(SIZE_MAX/2) throws bad_alloc without corrupting used()");
+
+        bool caught_max_bytes = false;
+        try {
+            void* bad_b = small_align_arena.allocate_bytes(SIZE_MAX);
+            (void)bad_b;
+        } catch (const std::bad_alloc&) {
+            caught_max_bytes = true;
+        }
+        check_true(caught_max_bytes && small_align_arena.used() == used_before_bad,
+                   "MemoryArena::allocate_bytes(SIZE_MAX) throws bad_alloc without corrupting used()");
+    }
+
+    // =========================================================================
+    // 3. Zero-Allocation Hot Paths (RangeNullspaceDecoder & Arena RadonOperator)
+    // =========================================================================
+    {
+        nn::ArenaScope scope(arena);
+
+        // 3a. RangeNullspaceDecoder::reconstruct zero Arena leak + matches reconstruct_from_prior
+        {
+            constexpr size_t N = 64, M = 16;
+            nn::SRHTOperator op(N, M, 0x1122334455667788ULL, true);
+            nn::NeuralNetwork prior_net;
+            prior_net.add_layer(M, 32, nn::Activation::GELU);
+            prior_net.add_layer(32, N, nn::Activation::Tanh);
+            for (const auto& layer : prior_net.layers()) {
+                layer.sync_packed_weights();
+            }
+            nn::RangeNullspaceDecoder decoder(op, prior_net);
+
+            auto y       = arena.allocate_span<float>(M, 64);
+            auto f_prior = arena.allocate_span<float>(N, 64);
+            auto x_rec1  = arena.allocate_span<float>(N, 64);
+            auto x_rec2  = arena.allocate_span<float>(N, 64);
+            for (size_t i = 0; i < M; ++i) y[i] = 0.25f * std::sin(static_cast<float>(i));
+
+            const size_t mark_hot = arena.used();
+            decoder.reconstruct(y, x_rec1, arena);
+            check_true(arena.used() == mark_hot, "RangeNullspaceDecoder::reconstruct leaves arena.used() unchanged");
+
+            prior_net.predict_into(y, f_prior, arena);
+            check_true(arena.used() == mark_hot, "NeuralNetwork::predict_into leaves arena.used() unchanged");
+
+            decoder.reconstruct_from_prior(y, f_prior, x_rec2, arena);
+            check_true(arena.used() == mark_hot, "RangeNullspaceDecoder::reconstruct_from_prior leaves arena.used() unchanged");
+
+            float max_diff = 0.0f;
+            for (size_t i = 0; i < N; ++i) max_diff = std::max(max_diff, std::abs(x_rec1[i] - x_rec2[i]));
+            check_true(max_diff < 1e-6f, "RangeNullspaceDecoder::reconstruct matches reconstruct_from_prior");
+        }
+
+        // 3b. Arena-backed RadonOperator(16, 8, 8, 32, arena): full-FOV ray spacing (num_rays < img_dim) & adjointness
+        {
+            const size_t mark_before_radon = arena.used();
+            {
+                nn::ArenaScope radon_scope(arena);
+                constexpr size_t IMG_DIM = 16, ANGLES = 8, RAYS = 8;
+                nn::RadonOperator radon_sub(IMG_DIM, ANGLES, RAYS, 32, arena);
+                const size_t dom = radon_sub.domain_dim();
+                const size_t rng_dim = radon_sub.range_dim();
+
+                auto x_border = arena.allocate_span<float>(dom, 64);
+                auto sino_b   = arena.allocate_span<float>(rng_dim, 64);
+                std::fill(x_border.begin(), x_border.end(), 0.0f);
+                x_border[1 * IMG_DIM + 1] = 5.0f; // Outer border pixel (x=1, y=1)
+
+                radon_sub.forward(x_border, sino_b, arena);
+                double border_norm2 = 0.0;
+                for (float v : sino_b) border_norm2 += static_cast<double>(v) * v;
+                check_true(std::sqrt(border_norm2) > 0.0,
+                           "RadonOperator full-FOV ray spacing covers outer border (x=1, y=1) when num_rays < img_dim");
+
+                std::mt19937 prng(9001);
+                std::uniform_real_distribution<float> udist(-1.0f, 1.0f);
+                auto xr  = arena.allocate_span<float>(dom, 64);
+                auto yr  = arena.allocate_span<float>(rng_dim, 64);
+                auto ax  = arena.allocate_span<float>(rng_dim, 64);
+                auto aty = arena.allocate_span<float>(dom, 64);
+                for (auto& v : xr) v = udist(prng);
+                for (auto& v : yr) v = udist(prng);
+
+                radon_sub.forward(xr, ax, arena);
+                radon_sub.adjoint(yr, aty, arena);
+                double lhs = 0.0, rhs = 0.0;
+                for (size_t i = 0; i < rng_dim; ++i) lhs += static_cast<double>(ax[i]) * yr[i];
+                for (size_t i = 0; i < dom; ++i)     rhs += static_cast<double>(xr[i]) * aty[i];
+                double rel_adj = std::abs(lhs - rhs) / (std::abs(lhs) + 1e-12);
+                check_true(rel_adj < 1e-5,
+                           "RadonOperator (num_rays < img_dim, Arena-backed) exact discrete adjointness");
+            }
+            check_true(arena.used() == mark_before_radon, "Arena-backed RadonOperator zero MemoryArena leak");
+        }
+    }
+
+    // =========================================================================
+    // 4. Mathematical Solver & Projector Fixes
+    // =========================================================================
+    {
+        nn::ArenaScope scope(arena);
+
+        // 4a. Radon FBP physical amplitude calibration on unit-amplitude centered disk (DIM=32, ANGLES=32, RAYS=32)
+        {
+            constexpr size_t DIM = 32, ANGLES = 32, RAYS = 32;
+            nn::RadonOperator radon(DIM, ANGLES, RAYS, 64, arena);
+            auto disk  = arena.allocate_span<float>(DIM * DIM, 64);
+            auto sino  = arena.allocate_span<float>(ANGLES * RAYS, 64);
+            auto x_fbp = arena.allocate_span<float>(DIM * DIM, 64);
+
+            for (size_t r = 0; r < DIM; ++r) {
+                for (size_t c = 0; c < DIM; ++c) {
+                    float dx = static_cast<float>(c) - 15.5f;
+                    float dy = static_cast<float>(r) - 15.5f;
+                    disk[r * DIM + c] = (dx * dx + dy * dy <= 100.0f) ? 1.0f : 0.0f;
+                }
+            }
+            radon.forward(disk, sino, arena);
+            radon.fbp(sino, x_fbp, arena);
+
+            double core_sum = 0.0;
+            size_t core_cnt = 0;
+            for (size_t r = 0; r < DIM; ++r) {
+                for (size_t c = 0; c < DIM; ++c) {
+                    float dx = static_cast<float>(c) - 15.5f;
+                    float dy = static_cast<float>(r) - 15.5f;
+                    if (dx * dx + dy * dy <= 49.0f) { // central core r <= 7.0 inside radius-10 disk
+                        core_sum += x_fbp[r * DIM + c];
+                        ++core_cnt;
+                    }
+                }
+            }
+            const float core_mean = static_cast<float>(core_sum / static_cast<double>(core_cnt));
+            check_true(core_mean >= 0.75f && core_mean <= 1.25f,
+                       "Radon FBP physical amplitude calibration in [0.75, 1.25] on unit disk");
+        }
+
+        // 4b. Radon Primal CGLS robustness on inconsistent sinogram + project_linf_box
+        {
+            constexpr size_t DIM = 16, ANGLES = 12, RAYS = 16;
+            nn::RadonOperator radon(DIM, ANGLES, RAYS, 80, arena);
+            const size_t N = radon.domain_dim();
+            const size_t M = radon.range_dim();
+
+            std::mt19937 rng(777);
+            std::normal_distribution<float> ndist(0.0f, 1.0f);
+
+            auto x_gt    = arena.allocate_span<float>(N, 64);
+            auto y_clean = arena.allocate_span<float>(M, 64);
+            auto y_inc   = arena.allocate_span<float>(M, 64);
+            auto x_cgls  = arena.allocate_span<float>(N, 64);
+            auto ax_cgls = arena.allocate_span<float>(M, 64);
+
+            for (size_t i = 0; i < N; ++i) x_gt[i] = (i % 5 == 0) ? 0.8f : 0.1f;
+            radon.forward(x_gt, y_clean, arena);
+            for (size_t i = 0; i < M; ++i) y_inc[i] = y_clean[i] + 0.35f * ndist(rng); // inconsistent component in ker(A^T)
+
+            radon.pinv(y_inc, x_cgls, arena);
+            radon.forward(x_cgls, ax_cgls, arena);
+
+            bool all_finite = true;
+            double res_inc = 0.0, y_inc_norm = 0.0;
+            for (float v : x_cgls) if (!std::isfinite(v)) all_finite = false;
+            for (size_t i = 0; i < M; ++i) {
+                double d = static_cast<double>(ax_cgls[i]) - y_inc[i];
+                res_inc += d * d;
+                y_inc_norm += static_cast<double>(y_inc[i]) * y_inc[i];
+            }
+            check_true(all_finite && std::sqrt(res_inc) < std::sqrt(y_inc_norm),
+                       "Radon Primal CGLS stable and contractive on inconsistent sinogram");
+
+            // RadonOperator::project_linf_box reduces ||A x_out - y||_inf
+            auto x_pert = arena.allocate_span<float>(N, 64);
+            auto x_proj = arena.allocate_span<float>(N, 64);
+            auto ax_in  = arena.allocate_span<float>(M, 64);
+            auto ax_out = arena.allocate_span<float>(M, 64);
+            for (size_t i = 0; i < N; ++i) x_pert[i] = x_gt[i] + 0.6f * ndist(rng);
+
+            const float hw = 0.25f;
+            radon.forward(x_pert, ax_in, arena);
+            float linf_before = 0.0f;
+            for (size_t i = 0; i < M; ++i) linf_before = std::max(linf_before, std::abs(ax_in[i] - y_clean[i]));
+
+            radon.project_linf_box(x_pert, y_clean, hw, x_proj, arena);
+            radon.forward(x_proj, ax_out, arena);
+            float linf_after = 0.0f;
+            for (size_t i = 0; i < M; ++i) linf_after = std::max(linf_after, std::abs(ax_out[i] - y_clean[i]));
+
+            check_true(std::isfinite(linf_after) && linf_after < linf_before && linf_after <= hw + 5e-2f,
+                       "RadonOperator::project_linf_box reduces ||A x_out - y||_inf into tolerance box");
+        }
+
+        // 4c. Scaled ADMM high-rho stability (admm_rho = 5.0 and 10.0)
+        {
+            constexpr size_t N = 256, M = 64;
+            nn::SRHTOperator srht(N, M, 0xCAFEBABE12345678ULL, true);
+            nn::UnrolledWeights w_admm = nn::UnrolledWeights::make_random(6, 16, 3, 42, 0.05f, 2, 1);
+            nn::ConstrainedSolver solver_admm(w_admm);
+
+            auto x_true = arena.allocate_span<float>(N, 64);
+            auto y      = arena.allocate_span<float>(M, 64);
+            auto x_out  = arena.allocate_span<float>(N, 64);
+            auto Ax     = arena.allocate_span<float>(M, 64);
+            for (size_t i = 0; i < N; ++i) x_true[i] = (i % 3 == 0) ? 0.75f : 0.0f;
+            srht.forward(x_true, y, arena);
+
+            for (float rho_val : {5.0f, 10.0f}) {
+                nn::ConstrainedSolver::Config cfg{};
+                cfg.use_admm = true;
+                cfg.admm_rho = rho_val;
+                cfg.use_box_constraint = true;
+                cfg.box_min = 0.0f;
+                cfg.box_max = 1.0f;
+                cfg.enforce_final_nullspace = true;
+
+                solver_admm.solve(srht, y, x_out, arena, cfg);
+                srht.forward(x_out, Ax, arena);
+
+                bool finite_bounded = true;
+                for (float v : x_out) {
+                    if (!std::isfinite(v) || std::abs(v) > 5.0f) finite_bounded = false;
+                }
+                double l2_err = 0.0;
+                for (size_t i = 0; i < M; ++i) {
+                    double d = static_cast<double>(Ax[i]) - y[i];
+                    l2_err += d * d;
+                }
+                check_true(finite_bounded && std::sqrt(l2_err) < 1e-5,
+                           "Scaled ADMM high-rho (rho=5, 10) remains finite, bounded, and ||Ax - y||_2 < 1e-5");
+            }
+        }
+
+        // 4d. All-zero signal quantization (INT8, INT4, 1-Bit)
+        {
+            constexpr size_t ZN = 37;
+            std::vector<float> zeros(ZN, 0.0f);
+            std::vector<float> dec(ZN, 99.0f);
+
+            std::vector<int8_t> q8(ZN);
+            float sc8 = 0.0f, off8 = 0.0f;
+            nn::quantize_to_int8(zeros, q8, sc8, off8);
+            nn::dequantize_from_int8(q8, dec, sc8, off8);
+            check_true(std::isfinite(sc8) && std::isfinite(off8), "All-zero INT8 scale/offset finite");
+            for (float v : dec) check_true(std::isfinite(v) && v == 0.0f, "All-zero INT8 dequantizes to 0.0f");
+
+            std::vector<uint8_t> q4(nn::int4_packed_bytes(ZN));
+            float sc4 = 0.0f, hw4 = 0.0f;
+            std::fill(dec.begin(), dec.end(), 99.0f);
+            nn::quantize_to_int4(zeros, q4, sc4, hw4);
+            nn::dequantize_from_int4(q4, dec, sc4);
+            check_true(std::isfinite(sc4) && std::isfinite(hw4), "All-zero INT4 scale/half_width finite");
+            for (float v : dec) check_true(std::isfinite(v) && v == 0.0f, "All-zero INT4 dequantizes to 0.0f");
+
+            std::vector<uint8_t> q1(nn::onebit_packed_bytes(ZN));
+            float sc1 = -1.0f, mg1 = -1.0f;
+            std::fill(dec.begin(), dec.end(), 99.0f);
+            nn::quantize_to_1bit(zeros, q1, sc1, mg1);
+            nn::dequantize_from_1bit(q1, dec, sc1);
+            check_true(std::isfinite(sc1) && sc1 == 0.0f && std::isfinite(mg1) && mg1 == 0.0f,
+                       "All-zero 1-bit quantization sets scale=0 and margin=0");
+            for (float v : dec) check_true(std::isfinite(v) && v == 0.0f, "All-zero 1-bit dequantizes to exact 0.0f");
+        }
+    }
+
+    // =========================================================================
+    // 5. Encoder <-> Decoder Alignment, Security & CNNW v4
+    // =========================================================================
+    {
+        // 5a. OPERATOR_HILBERT flag alone (without OPERATOR_CS_HADAMARD) round-trips cleanly
+        {
+            const size_t used_before = arena.used();
+            constexpr size_t N = 64;
+            std::vector<float> input(N);
+            for (size_t i = 0; i < N; ++i) input[i] = 0.25f + 0.5f * std::sin(0.15f * static_cast<float>(i));
+
+            CompressedPacketHeader hdr{};
+            hdr.magic = nn::HYPR_MAGIC;
+            hdr.version = nn::HYPR_VERSION;
+            hdr.flags = nn::OPERATOR_HILBERT; // alone, without OPERATOR_CS_HADAMARD
+            hdr.grid_dim = 4;
+            hdr.original_size = N;
+            hdr.compressed_measurements = N;
+            hdr.rademacher_seed = 0x13572468u;
+
+            std::vector<uint8_t> payload;
+            nn::AdaptiveCompressionEncoder::encode(input, hdr, payload, arena);
+
+            std::vector<float> rec(N, 0.0f);
+            nn::AdaptiveCompressionDecoder::decode(hdr, payload, rec, arena);
+
+            float max_err = 0.0f;
+            for (size_t i = 0; i < N; ++i) max_err = std::max(max_err, std::abs(input[i] - rec[i]));
+            check_true(max_err < 1e-4f && arena.used() == used_before,
+                       "OPERATOR_HILBERT alone round-trips cleanly between Encoder and Decoder");
+        }
+
+        // 5b. 2D OPERATOR_HILBERT (32x32 image, n=1024, grid_dim=32) routes, encodes, and decodes without 3D overrun
+        {
+            const size_t used_before = arena.used();
+            {
+                nn::ArenaScope s2d(arena);
+                constexpr size_t SIDE = 32;
+                constexpr size_t N2D  = SIDE * SIDE; // 1024 floats (whereas 32^3 = 32768!)
+                constexpr float  CANARY_VAL = -777.25f;
+
+                auto img2d  = arena.allocate_span<float>(N2D, 64);
+                auto canary1 = arena.allocate_span<float>(128, 64);
+                auto rec2d  = arena.allocate_span<float>(N2D, 64);
+                auto canary2 = arena.allocate_span<float>(128, 64);
+                std::fill(canary1.begin(), canary1.end(), CANARY_VAL);
+                std::fill(canary2.begin(), canary2.end(), CANARY_VAL);
+
+                for (size_t y = 0; y < SIDE; ++y) {
+                    for (size_t x = 0; x < SIDE; ++x) {
+                        img2d[y * SIDE + x] = 0.5f + 0.4f * std::sin(0.15f * static_cast<float>(x))
+                                                   * std::cos(0.15f * static_cast<float>(y));
+                    }
+                }
+
+                auto hdr_routed = nn::AnalyticalRouter::route(img2d, SIDE, 0.5f);
+                hdr_routed.flags |= nn::OPERATOR_HILBERT; // force 2D Hilbert path explicitly as well
+
+                std::vector<uint8_t> payload2d;
+                nn::AdaptiveCompressionEncoder::encode(img2d, hdr_routed, payload2d, arena);
+                nn::AdaptiveCompressionDecoder::decode(hdr_routed, payload2d, rec2d, arena);
+
+                bool canaries_intact = true;
+                for (float v : canary1) if (v != CANARY_VAL) canaries_intact = false;
+                for (float v : canary2) if (v != CANARY_VAL) canaries_intact = false;
+
+                double rec_energy = 0.0;
+                for (float v : rec2d) rec_energy += static_cast<double>(v) * v;
+                check_true(canaries_intact && std::isfinite(rec_energy) && rec_energy > 0.0,
+                           "2D OPERATOR_HILBERT (32x32, grid_dim=32) encodes/decodes cleanly with zero 3D buffer overrun");
+            }
+            check_true(arena.used() == used_before, "2D OPERATOR_HILBERT zero MemoryArena leak");
+        }
+
+        // 5c. Truncated packet payloads throw std::runtime_error cleanly across all quantization modes
+        {
+            const size_t used_before = arena.used();
+            const uint8_t quant_flags[] = {
+                0u,
+                nn::QUANT_INT8,
+                nn::QUANT_INT4,
+                nn::QUANT_1BIT
+            };
+            for (uint8_t qf : quant_flags) {
+                CompressedPacketHeader hdr{};
+                hdr.magic = nn::HYPR_MAGIC;
+                hdr.version = nn::HYPR_VERSION;
+                hdr.flags = static_cast<uint8_t>(nn::OPERATOR_CS_HADAMARD | qf);
+                hdr.grid_dim = 4;
+                hdr.original_size = 64;
+                hdr.compressed_measurements = 32;
+                float one = 1.0f;
+                std::memcpy(&hdr.quant_scale, &one, sizeof(float));
+
+                size_t valid_bytes = 32 * sizeof(float);
+                if (qf == nn::QUANT_INT8) valid_bytes = 32;
+                else if (qf == nn::QUANT_INT4) valid_bytes = nn::int4_packed_bytes(32);
+                else if (qf == nn::QUANT_1BIT) valid_bytes = nn::onebit_packed_bytes(32);
+
+                std::vector<uint8_t> truncated_payload(valid_bytes - 1u, 0u);
+                std::vector<float> out_rec(64, 0.0f);
+                bool threw_runtime_err = false;
+                try {
+                    nn::AdaptiveCompressionDecoder::decode(hdr, truncated_payload, out_rec, arena);
+                } catch (const std::runtime_error&) {
+                    threw_runtime_err = true;
+                }
+                check_true(threw_runtime_err && arena.used() == used_before,
+                           "Truncated packet payload throws std::runtime_error cleanly without Arena leak");
+            }
+        }
+
+        // 5d. AdaptiveCompressionDecoder::decode(..., &solver) neural-prior packet decoding end-to-end
+        {
+            const size_t used_before = arena.used();
+            constexpr size_t N = 256, M = 64;
+            std::vector<float> sig(N);
+            for (size_t i = 0; i < N; ++i) {
+                sig[i] = 0.5f + 0.35f * std::sin(0.08f * static_cast<float>(i));
+            }
+            nn::UnrolledWeights w_prior = nn::UnrolledWeights::make_random(3, 16, 3, 42, 0.1f, 2, 1);
+            nn::ConstrainedSolver solver_prior(w_prior);
+
+            CompressedPacketHeader hdr{};
+            hdr.magic = nn::HYPR_MAGIC;
+            hdr.version = nn::HYPR_VERSION;
+            hdr.flags = nn::OPERATOR_HILBERT | nn::OPERATOR_CS_HADAMARD | nn::CONSTRAINT_POCS;
+            hdr.grid_dim = 16; // 16x16 2D Hilbert + SRHT + Neural ADMM prior
+            hdr.original_size = N;
+            hdr.compressed_measurements = M;
+            hdr.rademacher_seed = 0x2468ACE0u;
+
+            std::vector<uint8_t> payload;
+            nn::AdaptiveCompressionEncoder::encode(sig, hdr, payload, arena);
+
+            std::vector<float> rec_neural(N, 0.0f);
+            nn::AdaptiveCompressionDecoder::decode(hdr, payload, rec_neural, arena, 0.0f, 1.0f, &solver_prior);
+
+            // Verify measurement consistency on Hilbert-folded domain
+            {
+                nn::ArenaScope verify_scope(arena);
+                auto folded_rec = arena.allocate_span<float>(N, 64);
+                auto y_orig     = arena.allocate_span<float>(M, 64);
+                auto y_rec      = arena.allocate_span<float>(M, 64);
+                std::memcpy(y_orig.data(), payload.data(), M * sizeof(float));
+                nn::fold_hilbert_nd(rec_neural, folded_rec, hdr.grid_dim);
+                nn::SRHTOperator op_chk(N, M, hdr.rademacher_seed, true);
+                op_chk.forward(folded_rec, y_rec, arena);
+
+                double err_l2 = 0.0;
+                for (size_t i = 0; i < M; ++i) {
+                    double d = static_cast<double>(y_rec[i]) - y_orig[i];
+                    err_l2 += d * d;
+                }
+                check_true(std::sqrt(err_l2) < 1e-5,
+                           "AdaptiveCompressionDecoder neural-prior satisfies ||A(fold(x_rec)) - y||_2 < 1e-5");
+            }
+            check_true(arena.used() == used_before,
+                       "AdaptiveCompressionDecoder neural-prior zero MemoryArena leak");
+        }
+
+        // 5e. CNNW v4 (2D Primal-Dual ADMM [v, u], version=4) & solve == solve_static bit-for-bit
+        {
+            const size_t used_before = arena.used();
+            {
+                nn::ArenaScope sv4(arena);
+                nn::UnrolledWeights w4 = std::ifstream("models/unrolled_2d_admm_v4.bin").good()
+                    ? nn::UnrolledWeights::load_mmap("models/unrolled_2d_admm_v4.bin")
+                    : (std::ifstream("../models/unrolled_2d_admm_v4.bin").good()
+                        ? nn::UnrolledWeights::load_mmap("../models/unrolled_2d_admm_v4.bin")
+                        : nn::UnrolledWeights::make_random(3, 12, 3, 42, 0.1f, 2, 2));
+
+                check_true(w4.version() == 4u && w4.is_2d() && w4.in_channels() == 2u,
+                           "CNNW v4 weights have version == 4, is_2d() == true, in_channels() == 2");
+
+                constexpr size_t SIDE = 16;
+                constexpr size_t N = SIDE * SIDE;
+                constexpr size_t M = N / 4;
+                nn::SRHTOperator op2d(N, M, 0xCAFEBABE12345678ULL, true);
+                nn::ConstrainedSolver solver4(w4);
+
+                auto x_gt    = arena.allocate_span<float>(N, 64);
+                auto y2d     = arena.allocate_span<float>(M, 64);
+                auto x_dyn4  = arena.allocate_span<float>(N, 64);
+                auto x_stat4 = arena.allocate_span<float>(N, 64);
+                auto Ax4     = arena.allocate_span<float>(M, 64);
+                for (size_t i = 0; i < N; ++i) {
+                    x_gt[i] = 0.5f + 0.4f * std::cos(0.1f * static_cast<float>(i));
+                }
+                op2d.forward(x_gt, y2d, arena);
+
+                nn::ConstrainedSolver::Config cfg4{};
+                cfg4.use_admm = true;
+                cfg4.admm_rho = 1.0f;
+                cfg4.use_box_constraint = true;
+                cfg4.box_min = 0.0f;
+                cfg4.box_max = 1.0f;
+                cfg4.enforce_final_nullspace = true;
+                cfg4.spatial_height = SIDE;
+                cfg4.spatial_width  = SIDE;
+
+                solver4.solve(op2d, y2d, x_dyn4, arena, cfg4);
+                solver4.solve_static(op2d, y2d, x_stat4, arena, cfg4);
+
+                check_true(std::memcmp(x_dyn4.data(), x_stat4.data(), N * sizeof(float)) == 0,
+                           "CNNW v4 solve matches solve_static bit-for-bit");
+
+                op2d.forward(x_stat4, Ax4, arena);
+                double err4 = 0.0;
+                for (size_t i = 0; i < M; ++i) {
+                    double d = static_cast<double>(Ax4[i]) - y2d[i];
+                    err4 += d * d;
+                }
+                check_true(std::sqrt(err4) < 1e-5, "CNNW v4 satisfies ||Ax - y||_2 < 1e-5");
+
+                // Also verify AdaptiveCompressionDecoder neural-prior path with CNNW v4
+                CompressedPacketHeader hdr4{};
+                hdr4.magic = nn::HYPR_MAGIC;
+                hdr4.version = nn::HYPR_VERSION;
+                hdr4.flags = nn::OPERATOR_HILBERT | nn::OPERATOR_CS_HADAMARD | nn::CONSTRAINT_POCS;
+                hdr4.grid_dim = SIDE;
+                hdr4.original_size = N;
+                hdr4.compressed_measurements = M;
+                hdr4.rademacher_seed = 0x2468ACE0u;
+
+                std::vector<uint8_t> pkt4;
+                std::vector<float> rec4(N, 0.0f);
+                nn::AdaptiveCompressionEncoder::encode(x_gt, hdr4, pkt4, arena);
+                nn::AdaptiveCompressionDecoder::decode(hdr4, pkt4, rec4, arena, 0.0f, 1.0f, &solver4);
+
+                double rec4_energy = 0.0;
+                for (float v : rec4) rec4_energy += static_cast<double>(v) * v;
+                check_true(std::isfinite(rec4_energy) && rec4_energy > 0.0,
+                           "AdaptiveCompressionDecoder end-to-end neural-prior decode with CNNW v4");
+            }
+            check_true(arena.used() == used_before, "CNNW v4 zero MemoryArena leak");
+        }
+    }
+
+    check_true(arena.used() == used_root, "Audit Regressions & Invariants Suite zero MemoryArena leak");
+    std::cout << "[PASS] Audit Regressions - Dual SIMD Parity, Arena Alignment, CGLS/FBP/ADMM Invariants, 2D Hilbert & CNNW v4\n";
+}
+
 int main() {
     std::cout << "====================================================================\n";
     std::cout << "  HYPERURANION SCIENTIFIC & NEURAL ENGINE - QA VERIFICATION SUITE   \n";
@@ -1500,6 +2302,7 @@ int main() {
     test_snodo4_quantization_tolerance_box();
     test_snodo3_admm_unrolled();
     test_snodo5_2d_cnn_and_fbp();
+    test_audit_regressions_and_invariants();
     std::cout << "====================================================================\n";
     std::cout << "  TUTTI I TEST INVARIANTI E BENCHMARK SUPERATI CON SUCCESSO!        \n";
     std::cout << "====================================================================\n";

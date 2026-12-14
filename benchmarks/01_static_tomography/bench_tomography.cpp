@@ -83,22 +83,22 @@ double compute_l2_err(std::span<const float> a, std::span<const float> b) {
 
 nn::UnrolledWeights load_2d_weights() {
     const char* candidates[] = {
+        "models/unrolled_2d_admm_v4.bin",
+        "../models/unrolled_2d_admm_v4.bin",
         "models/unrolled_2d_tomo.bin",
-        "../models/unrolled_2d_tomo.bin",
-        "models/unrolled_weights.bin",
-        "../models/unrolled_weights.bin"
+        "../models/unrolled_2d_tomo.bin"
     };
     for (const char* p : candidates) {
         if (std::ifstream(p).good()) return nn::UnrolledWeights::load_mmap(p);
     }
-    return nn::UnrolledWeights::make_random(3, 12, 3, 42, 0.1f, 1, 2);
+    return nn::UnrolledWeights::make_random(3, 12, 3, 42, 0.1f, 2, 2);
 }
 
 } // namespace
 
 int main() {
     std::cout << "========================================================================================\n";
-    std::cout << "  MILESTONE 5 - BENCHMARK 1: STATIC 2D TOMOGRAPHY (2D-CNN CNNW v3 + FBP + fp64 CG)\n";
+    std::cout << "  MILESTONE 5 - BENCHMARK 1: STATIC 2D TOMOGRAPHY (2D-CNN CNNW v4/v3 + FBP + fp64 CGLS)\n";
     std::cout << "========================================================================================\n";
 
     constexpr size_t DIM = 64;
@@ -108,6 +108,10 @@ int main() {
     nn::MemoryArena arena(32 * 1024 * 1024, 64);
     nn::UnrolledWeights weights_2d = load_2d_weights();
     nn::ConstrainedSolver solver_2d(weights_2d);
+    std::cout << "  [Loaded Backbone] CNNW v" << weights_2d.version()
+              << " | 2D=" << (weights_2d.is_2d() ? "yes" : "no")
+              << " | in_channels=" << weights_2d.in_channels()
+              << " | blocks=" << weights_2d.num_blocks() << "\n";
 
     std::vector<float> phantom(N, 0.0f);
     generate_shepp_logan_2d(phantom, DIM);

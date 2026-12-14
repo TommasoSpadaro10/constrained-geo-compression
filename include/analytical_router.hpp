@@ -1,8 +1,11 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cmath>
+#include <cstring>
 #include <span>
+#include <stdexcept>
 #include <vector>
 #include "router_kernels.h"
 
@@ -27,6 +30,13 @@ struct AnalyticalRouter {
     // Inspect with explicit spatial dimensions (2D or 3D)
     static inline BlockAnalyticsMetrics inspect(std::span<const float> data, size_t dim_x, size_t dim_y, size_t dim_z) {
         BlockAnalyticsMetrics metrics{};
+        if (data.empty()) {
+            return metrics;
+        }
+        if (dim_x == 0 || dim_y == 0 || dim_z == 0 ||
+            dim_y > data.size() / dim_x || dim_z > data.size() / (dim_x * dim_y)) {
+            throw std::invalid_argument("AnalyticalRouter::inspect: spatial dimensions exceed data span.");
+        }
         kernel_autocorrelation_hurst_decision(data.data(), data.size(), &metrics);
         kernel_spectral_gini_decision(data.data(), data.size(), &metrics);
         kernel_structure_tensor_anisotropy_decision(data.data(), dim_x, dim_y, dim_z, &metrics);
@@ -55,7 +65,13 @@ struct AnalyticalRouter {
         header.flags = 0;
         header.grid_dim = static_cast<uint16_t>(grid_dim);
         header.original_size = static_cast<uint32_t>(block.size());
-        header.compressed_measurements = static_cast<uint32_t>(block.size() * compression_ratio);
+
+        const float clamped_ratio = std::clamp(compression_ratio, 0.0f, 1.0f);
+        size_t m_est = static_cast<size_t>(static_cast<double>(block.size()) * static_cast<double>(clamped_ratio));
+        if (!block.empty() && clamped_ratio > 0.0f && m_est == 0) {
+            m_est = 1;
+        }
+        header.compressed_measurements = static_cast<uint32_t>(std::min(m_est, block.size()));
         header.rademacher_seed = 0;
         header.quant_scale = 0;
         header.quant_offset = 0;
@@ -70,9 +86,12 @@ struct AnalyticalRouter {
         BlockAnalyticsMetrics metrics = inspect(block, dim_x, dim_y, dim_z);
 
         // Mutually exclusive primary operator selection:
-        // High directional anisotropy -> Radon (+ CG reconstruction)
-        // Otherwise -> Compressive Sensing (Hadamard) + optional Hilbert folding for correlated fields
-        if (metrics.structure_tensor_anisotropy > 0.65 && metrics.hurst_exponent < 0.75) {
+        // High directional anisotropy with oscillatory wave structure -> Radon (+ CG reconstruction)
+        // Smooth correlated fields (high Hurst) or sparse spectra -> Hilbert + Hadamard CS
+        const bool use_radon =
+            (metrics.structure_tensor_anisotropy > 0.65 && metrics.hurst_exponent < 0.75);
+
+        if (use_radon) {
             header.flags |= OPERATOR_RADON;
             header.flags |= RECON_CG;
         } else {
@@ -95,16 +114,18 @@ struct AnalyticalRouter {
         const uint8_t* header_bytes = reinterpret_cast<const uint8_t*>(&header);
         out_bytes.insert(out_bytes.end(), header_bytes, header_bytes + sizeof(CompressedPacketHeader));
 
-        const uint8_t* payload_bytes = reinterpret_cast<const uint8_t*>(payload.data());
-        out_bytes.insert(out_bytes.end(), payload_bytes, payload_bytes + (payload.size() * sizeof(float)));
+        if (!payload.empty()) {
+            const uint8_t* payload_bytes = reinterpret_cast<const uint8_t*>(payload.data());
+            out_bytes.insert(out_bytes.end(), payload_bytes, payload_bytes + (payload.size() * sizeof(float)));
+        }
     }
 
     static inline bool deserialize_header(std::span<const uint8_t> in_bytes, CompressedPacketHeader& out_header, size_t& payload_offset) {
         if (in_bytes.size() < sizeof(CompressedPacketHeader)) {
             return false;
         }
-        std::copy(in_bytes.begin(), in_bytes.begin() + sizeof(CompressedPacketHeader), reinterpret_cast<uint8_t*>(&out_header));
-        if (out_header.magic != HYPR_MAGIC) {
+        std::memcpy(&out_header, in_bytes.data(), sizeof(CompressedPacketHeader));
+        if (out_header.magic != HYPR_MAGIC || out_header.version != HYPR_VERSION) {
             return false;
         }
         payload_offset = sizeof(CompressedPacketHeader);

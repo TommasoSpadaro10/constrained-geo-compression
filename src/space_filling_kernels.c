@@ -1,5 +1,7 @@
 #include "space_filling_kernels.h"
+#if defined(__AVX2__) || defined(__BMI2__)
 #include <immintrin.h>
+#endif
 #include <string.h>
 
 /* ==========================================================================
@@ -111,6 +113,7 @@ void morton3d_decode_bmi2(uint64_t code, uint32_t* x, uint32_t* y, uint32_t* z) 
  * ========================================================================== */
 
 uint32_t hilbert2d_xy2d_scalar(uint32_t bits, uint32_t x, uint32_t y) {
+    if (bits == 0) return 0;
     uint32_t d = 0;
     for (uint32_t s = 1u << (bits - 1); s > 0; s >>= 1) {
         uint32_t rx = (x & s) > 0;
@@ -130,6 +133,11 @@ uint32_t hilbert2d_xy2d_scalar(uint32_t bits, uint32_t x, uint32_t y) {
 }
 
 void hilbert2d_d2xy_scalar(uint32_t bits, uint32_t d, uint32_t* x, uint32_t* y) {
+    if (bits == 0) {
+        *x = 0;
+        *y = 0;
+        return;
+    }
     uint32_t tx = 0, ty = 0;
     uint32_t t = d;
     for (uint32_t s = 1u; s < (1u << bits); s <<= 1) {

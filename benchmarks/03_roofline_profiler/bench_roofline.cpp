@@ -124,7 +124,7 @@ int main() {
         auto t0 = std::chrono::high_resolution_clock::now();
         for (int r = 0; r < R; ++r) hilbert3d_fold_tiled_avx2(in.data(), out.data(), BITS);
         auto t1 = std::chrono::high_resolution_clock::now();
-        entries.push_back({"hilbert3d_fold_tiled_avx2", 1.0 * N, 2.0 * N * 4.0, std::chrono::duration<double>(t1 - t0).count() / R});
+        entries.push_back({"hilbert3d_fold_tiled_avx2", 0.0, 2.0 * N * 4.0, std::chrono::duration<double>(t1 - t0).count() / R});
     }
     {
         nn::ArenaScope s(arena);
@@ -204,15 +204,17 @@ int main() {
         bool compute_bound = (ai >= ridge_ai);
         double ceiling = compute_bound ? peak_gflops : (ai * dram_bw_gbs);
         double pct = (ai > 0.0)
-            ? std::min(100.0, 100.0 * gflops / (ceiling + 1e-9))
-            : std::min(100.0, 100.0 * gbs / (dram_bw_gbs + 1e-9));
+            ? (100.0 * gflops / (ceiling + 1e-9))
+            : (100.0 * gbs / (dram_bw_gbs + 1e-9));
+        const bool cached_exceeds_dram = (!compute_bound && pct > 100.0);
 
         std::cout << std::left << std::setw(30) << e.name
                   << std::right << std::setw(12) << ai
                   << std::setw(14) << gflops
                   << std::setw(14) << gbs
                   << std::setw(18) << (compute_bound ? "Compute-Bound" : "Memory-Bound")
-                  << std::setw(11) << pct << "%\n";
+                  << std::setw(11) << pct << "%"
+                  << (cached_exceeds_dram ? " (L2/L3 cached)" : "") << "\n";
     }
     std::cout << "=====================================================================================================\n";
 

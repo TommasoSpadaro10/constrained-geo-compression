@@ -77,7 +77,7 @@ void radon2d_adjoint_q16_16(
     const int32_t* cos_q16,
     const int32_t* sin_q16);
 
-/* Conjugate Gradient micro-solver su scratchpad Arena per pseudo-inversa di Radon A^+ */
+/* Primal Paige-Saunders CGLS solver on Arena scratchpad (>= 2*M + 2*N floats, M=num_angles*num_rays, N=img_dim*img_dim) */
 void radon2d_pinv_cg_q16_16(
     const float* sinogram,
     float* x_pinv,

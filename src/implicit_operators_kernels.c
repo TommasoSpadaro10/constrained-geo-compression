@@ -1,5 +1,7 @@
 #include "implicit_operators_kernels.h"
+#if defined(__AVX2__) || defined(__BMI2__)
 #include <immintrin.h>
+#endif
 #include <math.h>
 #include <string.h>
 
@@ -333,13 +335,6 @@ void srht_nullspace_fused_scalar(
     srht_perm_params(n, seed, &a, &b);
     size_t mask = n - 1u;
 
-    /* Usiamo x_out temporaneamente per i m campioni se x_out != x_range e x_out != f_y,
-     * oppure azzeriamo i non-selezionati tramite un flag bitset/scambio */
-    for (size_t i = 0; i < n; ++i) {
-        /* Invertibilità affine: tuttavia più semplice ed O(n): marchiamo il bit di segno
-         * o usiamo la biiezione inversa di a (dispari modulo 2^k). */
-        (void)i;
-    }
     /* Inverso moltiplicativo di `a` (dispari) modulo 2^64 via Newton-Raphson (5 step) */
     uint64_t a64 = (uint64_t)a | 1ULL;
     uint64_t inv_a = a64;
@@ -519,27 +514,30 @@ void radon2d_forward_q16_16(
     const int32_t* cos_q16,
     const int32_t* sin_q16)
 {
-    const int32_t half_dim_q16 = (int32_t)(img_dim << 15);
-    const int32_t half_ray_q16 = (int32_t)(num_rays << 15);
+    if (img_dim == 0 || num_angles == 0 || num_rays == 0) return;
+
+    const int64_t dim64        = (int64_t)img_dim;
+    const int64_t rays64       = (int64_t)num_rays;
+    const int32_t half_dim_q16 = (int32_t)(dim64 * 32768LL);
     const int32_t dim_i32      = (int32_t)img_dim;
-    const int32_t t0_q16       = -half_dim_q16 + (1 << 15);
+    const int32_t t0_q16       = -half_dim_q16 + 32768;
 
     for (size_t a = 0; a < num_angles; ++a) {
         const int32_t c = cos_q16[a];
         const int32_t s = sin_q16[a];
-        const int64_t step_x_q32 = -((int64_t)s << 16);
-        const int64_t step_y_q32 =  ((int64_t)c << 16);
+        const int64_t step_x_q32 = -((int64_t)s * 65536LL);
+        const int64_t step_y_q32 =  ((int64_t)c * 65536LL);
 
         for (size_t r = 0; r < num_rays; ++r) {
-            const int32_t rho_q16 = ((int32_t)r << 16) - half_ray_q16 + (1 << 15);
+            const int32_t rho_q16 = (int32_t)((((2LL * (int64_t)r + 1LL) * dim64 * 32768LL) / rays64) - (dim64 * 32768LL));
             int64_t x_q32 = ((int64_t)rho_q16 * c) - ((int64_t)t0_q16 * s);
             int64_t y_q32 = ((int64_t)rho_q16 * s) + ((int64_t)t0_q16 * c);
             float acc = 0.0f;
 
             /* Strength-reduced Q16.16 DDA: solo somme intere e shift >> 16, bit-identical a rho*c - t*s */
             for (size_t step = 0; step < img_dim; ++step) {
-                int32_t ix = ((int32_t)(x_q32 >> 16) + half_dim_q16) >> 16;
-                int32_t iy = ((int32_t)(y_q32 >> 16) + half_dim_q16) >> 16;
+                int32_t ix = (int32_t)(((x_q32 >> 16) + (int64_t)half_dim_q16) >> 16);
+                int32_t iy = (int32_t)(((y_q32 >> 16) + (int64_t)half_dim_q16) >> 16);
                 if ((uint32_t)ix < (uint32_t)dim_i32 && (uint32_t)iy < (uint32_t)dim_i32) {
                     acc += image[(size_t)iy * img_dim + (size_t)ix];
                 }
@@ -560,27 +558,31 @@ void radon2d_adjoint_q16_16(
     const int32_t* cos_q16,
     const int32_t* sin_q16)
 {
+    if (img_dim == 0) return;
     memset(backproj, 0, img_dim * img_dim * sizeof(float));
-    const int32_t half_dim_q16 = (int32_t)(img_dim << 15);
-    const int32_t half_ray_q16 = (int32_t)(num_rays << 15);
+    if (num_angles == 0 || num_rays == 0) return;
+
+    const int64_t dim64        = (int64_t)img_dim;
+    const int64_t rays64       = (int64_t)num_rays;
+    const int32_t half_dim_q16 = (int32_t)(dim64 * 32768LL);
     const int32_t dim_i32      = (int32_t)img_dim;
-    const int32_t t0_q16       = -half_dim_q16 + (1 << 15);
+    const int32_t t0_q16       = -half_dim_q16 + 32768;
 
     for (size_t a = 0; a < num_angles; ++a) {
         const int32_t c = cos_q16[a];
         const int32_t s = sin_q16[a];
-        const int64_t step_x_q32 = -((int64_t)s << 16);
-        const int64_t step_y_q32 =  ((int64_t)c << 16);
+        const int64_t step_x_q32 = -((int64_t)s * 65536LL);
+        const int64_t step_y_q32 =  ((int64_t)c * 65536LL);
 
         for (size_t r = 0; r < num_rays; ++r) {
             const float val = sinogram[a * num_rays + r];
-            const int32_t rho_q16 = ((int32_t)r << 16) - half_ray_q16 + (1 << 15);
+            const int32_t rho_q16 = (int32_t)((((2LL * (int64_t)r + 1LL) * dim64 * 32768LL) / rays64) - (dim64 * 32768LL));
             int64_t x_q32 = ((int64_t)rho_q16 * c) - ((int64_t)t0_q16 * s);
             int64_t y_q32 = ((int64_t)rho_q16 * s) + ((int64_t)t0_q16 * c);
 
             for (size_t step = 0; step < img_dim; ++step) {
-                int32_t ix = ((int32_t)(x_q32 >> 16) + half_dim_q16) >> 16;
-                int32_t iy = ((int32_t)(y_q32 >> 16) + half_dim_q16) >> 16;
+                int32_t ix = (int32_t)(((x_q32 >> 16) + (int64_t)half_dim_q16) >> 16);
+                int32_t iy = (int32_t)(((y_q32 >> 16) + (int64_t)half_dim_q16) >> 16);
                 if ((uint32_t)ix < (uint32_t)dim_i32 && (uint32_t)iy < (uint32_t)dim_i32) {
                     backproj[(size_t)iy * img_dim + (size_t)ix] += val;
                 }
@@ -602,60 +604,82 @@ void radon2d_pinv_cg_q16_16(
     size_t max_iters,
     float* scratch_arena)
 {
-    const size_t m = num_angles * num_rays;
+    const size_t M = num_angles * num_rays;
+    const size_t N = img_dim * img_dim;
+    if (N == 0) return;
 
-    /* Risolviamo (A * A^T + eps*I) u = y nel dominio del sinogramma con accumulatori fp64
-     * per evitare perdita di ortogonalit? di Krylov, poi x_pinv = A^T u. */
-    float* u   = scratch_arena;
-    float* r   = u + m;
-    float* p   = r + m;
-    float* Ap  = p + m;
-    float* tmp = Ap + m; /* dimensione img_dim * img_dim */
+    memset(x_pinv, 0, N * sizeof(float));
+    if (M == 0 || max_iters == 0) return;
 
-    memset(u, 0, m * sizeof(float));
-    memcpy(r, sinogram, m * sizeof(float));
-    memcpy(p, sinogram, m * sizeof(float));
+    /* Primal Paige-Saunders CGLS solving min_x ||A x - y||_2^2 + eps_reg ||x||_2^2:
+     * Annihilates inconsistent y_perp in ker(A^T) immediately at r_0 = A^T y and
+     * accumulates inner products in fp64 without premature float32 casts. */
+    float* s = scratch_arena;
+    float* q = s + M;
+    float* r = q + M;
+    float* p = r + N;
 
-    double rs_old = 0.0;
-    for (size_t i = 0; i < m; ++i) {
-        rs_old += (double)r[i] * (double)r[i];
+    memcpy(s, sinogram, M * sizeof(float));
+    radon2d_adjoint_q16_16(s, r, img_dim, num_angles, num_rays, cos_q16, sin_q16);
+    memcpy(p, r, N * sizeof(float));
+
+    double gamma_0 = 0.0;
+    for (size_t j = 0; j < N; ++j) {
+        gamma_0 += (double)r[j] * (double)r[j];
     }
+    if (gamma_0 <= 1e-30) return;
 
-    const double eps_reg = 1e-6;
-    for (size_t it = 0; it < max_iters && rs_old > 1e-14; ++it) {
-        radon2d_adjoint_q16_16(p, tmp, img_dim, num_angles, num_rays, cos_q16, sin_q16);
-        radon2d_forward_q16_16(tmp, Ap, img_dim, num_angles, num_rays, cos_q16, sin_q16);
+    const double eps_reg   = 1e-7;
+    const double tol_gamma = 1e-12 * gamma_0;
+    double gamma = gamma_0;
 
-        double pAp = 0.0;
-        for (size_t i = 0; i < m; ++i) {
-            Ap[i] = (float)((double)Ap[i] + eps_reg * (double)p[i]);
-            pAp += (double)p[i] * (double)Ap[i];
+    for (size_t it = 0; it < max_iters && gamma > tol_gamma; ++it) {
+        radon2d_forward_q16_16(p, q, img_dim, num_angles, num_rays, cos_q16, sin_q16);
+
+        double q_norm2 = 0.0;
+        for (size_t i = 0; i < M; ++i) {
+            q_norm2 += (double)q[i] * (double)q[i];
         }
-        if (pAp <= 1e-18) break;
-
-        const double alpha = rs_old / pAp;
-        double rs_new = 0.0;
-        for (size_t i = 0; i < m; ++i) {
-            u[i] = (float)((double)u[i] + alpha * (double)p[i]);
-            double ri = (double)r[i] - alpha * (double)Ap[i];
-            r[i] = (float)ri;
-            rs_new += ri * ri;
+        double p_norm2 = 0.0;
+        for (size_t j = 0; j < N; ++j) {
+            p_norm2 += (double)p[j] * (double)p[j];
         }
-        if (rs_new <= 1e-14) break;
 
-        const double beta = rs_new / rs_old;
-        for (size_t i = 0; i < m; ++i) {
-            p[i] = (float)((double)r[i] + beta * (double)p[i]);
+        const double xi = q_norm2 + eps_reg * p_norm2;
+        if (xi <= 1e-30) break;
+
+        const double alpha   = gamma / xi;
+        const float  alpha_f = (float)alpha;
+
+        for (size_t j = 0; j < N; ++j) {
+            x_pinv[j] += alpha_f * p[j];
         }
-        rs_old = rs_new;
+        for (size_t i = 0; i < M; ++i) {
+            s[i] -= alpha_f * q[i];
+        }
+
+        radon2d_adjoint_q16_16(s, r, img_dim, num_angles, num_rays, cos_q16, sin_q16);
+
+        double gamma_new = 0.0;
+        for (size_t j = 0; j < N; ++j) {
+            float rj = (float)((double)r[j] - eps_reg * (double)x_pinv[j]);
+            r[j] = rj;
+            gamma_new += (double)rj * (double)rj;
+        }
+        if (gamma_new <= tol_gamma) break;
+
+        const double beta   = gamma_new / gamma;
+        const float  beta_f = (float)beta;
+        for (size_t j = 0; j < N; ++j) {
+            p[j] = r[j] + beta_f * p[j];
+        }
+        gamma = gamma_new;
     }
-
-    radon2d_adjoint_q16_16(u, x_pinv, img_dim, num_angles, num_rays, cos_q16, sin_q16);
 }
 
-/* Filtered Back-Projection (FBP) con convoluzione discreta Ram-Lak (ramp filter) 1D per angolo:
- *   h[0] = 1/4,  h[k] = 0 (k pari != 0),  h[k] = -1 / (pi^2 * k^2) (k dispari)
- * seguito da retro-proiezione Q16.16 normalizzata per pi / (2 * num_angles). */
+/* Filtered Back-Projection (FBP) con filtro analitico di Shepp-Logan / Ram-Lak finestrato sinc 1D:
+ *   h[k] = -2 / (pi^2 * (4 * k^2 - 1)) per ogni intero k (h[0] = 2/pi^2, serie telescopica a somma zero)
+ * seguito da retro-proiezione Q16.16 con quadratura esatta (pi / num_angles) * (img_dim / num_rays). */
 void radon2d_fbp_q16_16(
     const float* sinogram,
     float* x_fbp,
@@ -666,24 +690,27 @@ void radon2d_fbp_q16_16(
     const int32_t* sin_q16,
     float* scratch_arena)
 {
+    if (img_dim == 0) return;
+    if (num_angles == 0 || num_rays == 0) {
+        memset(x_fbp, 0, img_dim * img_dim * sizeof(float));
+        return;
+    }
+
     float* filtered = scratch_arena;
-    const double inv_pi2 = 1.0 / (3.14159265358979323846 * 3.14159265358979323846);
-    const float norm_scale = (num_angles > 0)
-        ? (float)(3.14159265358979323846 / (2.0 * (double)num_angles))
-        : 1.0f;
+    const double two_over_pi2 = 2.0 / (3.14159265358979323846 * 3.14159265358979323846);
+    const float norm_scale = (float)((3.14159265358979323846 / (double)num_angles) * ((double)img_dim / (double)num_rays));
 
     for (size_t a = 0; a < num_angles; ++a) {
         const float* row_in = sinogram + a * num_rays;
         float* row_out = filtered + a * num_rays;
         for (size_t r = 0; r < num_rays; ++r) {
-            double acc = 0.25 * (double)row_in[r];
+            double acc = 0.0;
             for (size_t rp = 0; rp < num_rays; ++rp) {
-                ptrdiff_t k = (ptrdiff_t)r - (ptrdiff_t)rp;
-                if ((k & 1) != 0) {
-                    acc -= (double)row_in[rp] * (inv_pi2 / (double)(k * k));
-                }
+                int64_t k = (int64_t)r - (int64_t)rp;
+                double denom = (double)(4LL * k * k - 1LL);
+                acc -= (double)row_in[rp] * (two_over_pi2 / denom);
             }
-            row_out[r] = (float)acc * norm_scale;
+            row_out[r] = (float)(acc * (double)norm_scale);
         }
     }
 

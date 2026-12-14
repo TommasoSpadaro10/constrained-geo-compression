@@ -2,22 +2,12 @@
 #define NEURAL_INFERENCE_KERNELS_H
 
 /*
- * Binary weight format specification (flat .bin):
- * Header (16 bytes):
- *   - Magic Number (4 bytes): "NNBW"
- *   - Version (4 bytes): uint32_t
- *   - Num Layers (4 bytes): uint32_t
- *   - Reserved (4 bytes): 0
- *
- * Layer Records (variable size):
- *   - Type (4 bytes): uint32_t (0=Linear, 1=Conv1D, 2=Conv2D)
- *   - In Channels (4 bytes): uint32_t
- *   - Out Channels (4 bytes): uint32_t
- *   - Kernel Size (4 bytes): uint32_t (0 for Linear)
- *   - Weights Size (4 bytes): uint32_t (in bytes)
- *   - Bias Size (4 bytes): uint32_t (in bytes)
- *   - Weights data (variable size): float32_t array
- *   - Bias data (variable size): float32_t array
+ * Binary weight format specification (flat .bin — CNNW v1..v4):
+ * Header:
+ *   - Magic Number (4 bytes): "CNNW"
+ *   - Version (4 bytes): uint32_t (1..4)
+ *   - Architecture metadata & Layer Records (Linear, Conv1D, Conv2D, Depthwise/Unrolled blocks)
+ *   - Contiguous float32 weights & bias arrays (zero-copy mmap compatible)
  */
 
 #include <stddef.h>
@@ -27,6 +17,13 @@
 extern "C" {
 #endif
 
+/* Scalar Reference Kernels */
+void linear_forward_scalar(const float* input, const float* weights, const float* bias, float* output, size_t in_features, size_t out_features);
+void conv1d_forward_scalar(const float* input, const float* weights, const float* bias, float* output, size_t in_channels, size_t out_channels, size_t kernel_size, size_t length);
+void conv2d_forward_scalar(const float* input, const float* weights, const float* bias, float* output, size_t in_channels, size_t out_channels, size_t kernel_height, size_t kernel_width, size_t height, size_t width);
+void relu_epilogue_scalar(float* data, size_t length);
+
+/* Hardware-Optimized AVX2 + FMA Kernels (with automatic Scalar fallback) */
 void linear_forward_avx2(const float* input, const float* weights, const float* bias, float* output, size_t in_features, size_t out_features);
 void conv1d_forward_avx2(const float* input, const float* weights, const float* bias, float* output, size_t in_channels, size_t out_channels, size_t kernel_size, size_t length);
 void conv2d_forward_avx2(const float* input, const float* weights, const float* bias, float* output, size_t in_channels, size_t out_channels, size_t kernel_height, size_t kernel_width, size_t height, size_t width);

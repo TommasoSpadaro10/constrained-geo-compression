@@ -1,6 +1,7 @@
 #ifndef CONSTRAINED_SOLVER_HPP
 #define CONSTRAINED_SOLVER_HPP
 
+#include <algorithm>
 #include <cmath>
 #include <concepts>
 #include <cstddef>
@@ -10,6 +11,10 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 
 #include "memory_arena.hpp"
 #include "implicit_operators.hpp"
@@ -26,6 +31,68 @@ void epilogue_fusion_avx2(
 namespace nn {
 
 constexpr uint32_t CNNW_MAGIC = 0x434E4E57u; // "CNNW"
+
+namespace detail {
+
+inline void residual_add_avx2(const float* a, const float* b, float* out, size_t n) noexcept {
+    size_t i = 0;
+#ifdef __AVX2__
+    for (; i + 8 <= n; i += 8) {
+        __m256 va = _mm256_loadu_ps(a + i);
+        __m256 vb = _mm256_loadu_ps(b + i);
+        _mm256_storeu_ps(out + i, _mm256_add_ps(va, vb));
+    }
+#endif
+    for (; i < n; ++i) {
+        out[i] = a[i] + b[i];
+    }
+}
+
+inline void vec_sub_avx2(const float* a, const float* b, float* out, size_t n) noexcept {
+    size_t i = 0;
+#ifdef __AVX2__
+    for (; i + 8 <= n; i += 8) {
+        __m256 va = _mm256_loadu_ps(a + i);
+        __m256 vb = _mm256_loadu_ps(b + i);
+        _mm256_storeu_ps(out + i, _mm256_sub_ps(va, vb));
+    }
+#endif
+    for (; i < n; ++i) {
+        out[i] = a[i] - b[i];
+    }
+}
+
+/* Scaled ADMM (v = z - u, z = clamp(x + u, min, max)) where u = lambda / rho is ALREADY scaled
+ * by 1/rho: exact scaled dual update for EVERY rho > 0 is u <- u + (x - z). */
+inline void admm_z_u_update_avx2(
+    const float* x,
+    float* z,
+    float* u,
+    size_t n,
+    float box_min,
+    float box_max) noexcept
+{
+    size_t i = 0;
+#ifdef __AVX2__
+    const __m256 vmin = _mm256_set1_ps(box_min);
+    const __m256 vmax = _mm256_set1_ps(box_max);
+    for (; i + 8 <= n; i += 8) {
+        __m256 vx = _mm256_loadu_ps(x + i);
+        __m256 vu = _mm256_loadu_ps(u + i);
+        __m256 vz = _mm256_min_ps(_mm256_max_ps(_mm256_add_ps(vx, vu), vmin), vmax);
+        __m256 vu_new = _mm256_add_ps(vu, _mm256_sub_ps(vx, vz));
+        _mm256_storeu_ps(z + i, vz);
+        _mm256_storeu_ps(u + i, vu_new);
+    }
+#endif
+    for (; i < n; ++i) {
+        float zi = std::clamp(x[i] + u[i], box_min, box_max);
+        z[i] = zi;
+        u[i] = u[i] + (x[i] - zi);
+    }
+}
+
+} // namespace detail
 
 /* Snodo 5: C++20 Concept for compile-time static operator dispatch (zero vtable overhead) */
 template <typename Op>
@@ -129,6 +196,8 @@ public:
     explicit ConstrainedSolver(const UnrolledWeights& weights) noexcept
         : weights_(weights) {}
 
+    [[nodiscard]] const UnrolledWeights& weights() const noexcept { return weights_; }
+
     /* Runtime polymorphic entry point (Snodo 5: packet-header runtime dispatch) */
     void solve(
         const LinearOperator& op,
@@ -149,6 +218,12 @@ public:
         const size_t n = op.domain_dim();
         if (y.size() != op.range_dim() || x_out.size() != n) {
             throw std::invalid_argument("ConstrainedSolver::solve_static dimension mismatch.");
+        }
+        if (cfg.use_box_constraint && cfg.box_min > cfg.box_max) {
+            throw std::invalid_argument("ConstrainedSolver::solve_static invalid box bounds (box_min > box_max).");
+        }
+        if (cfg.use_admm && !(cfg.admm_rho > 0.0f && std::isfinite(cfg.admm_rho))) {
+            throw std::invalid_argument("ConstrainedSolver::solve_static admm_rho must be finite and > 0.");
         }
 
         ArenaScope scope(arena);
@@ -185,16 +260,12 @@ public:
             auto dual_in = (weights_.in_channels() == 2u) ? arena.allocate_span<float>(2 * n, 64) : std::span<float>{};
 
             for (const auto& blk : weights_.blocks()) {
-                for (size_t i = 0; i < n; ++i) v_arg[i] = z_cur[i] - u_cur[i];
+                detail::vec_sub_avx2(z_cur.data(), u_cur.data(), v_arg.data(), n);
                 eval_block(blk, v_arg.data(), u_cur.data(), dual_in.data(), hidden.data(), delta.data(), n, cfg);
-                for (size_t i = 0; i < n; ++i) x_nn[i] = v_arg[i] + delta[i];
+                detail::residual_add_avx2(v_arg.data(), delta.data(), x_nn.data(), n);
                 project_meas(x_nn, x_cur);
                 if (cfg.use_box_constraint) {
-                    for (size_t i = 0; i < n; ++i) {
-                        float zi = std::clamp(x_cur[i] + u_cur[i], cfg.box_min, cfg.box_max);
-                        z_cur[i] = zi;
-                        u_cur[i] += cfg.admm_rho * (x_cur[i] - zi);
-                    }
+                    detail::admm_z_u_update_avx2(x_cur.data(), z_cur.data(), u_cur.data(), n, cfg.box_min, cfg.box_max);
                 } else {
                     std::memcpy(z_cur.data(), x_cur.data(), n * sizeof(float));
                 }
@@ -204,11 +275,10 @@ public:
         }
 
         auto dual_in = (weights_.in_channels() == 2u) ? arena.allocate_span<float>(2 * n, 64) : std::span<float>{};
-        if (!dual_in.empty()) std::memset(dual_in.data() + n, 0, n * sizeof(float));
 
         for (const auto& blk : weights_.blocks()) {
             eval_block(blk, x_cur.data(), nullptr, dual_in.data(), hidden.data(), delta.data(), n, cfg);
-            for (size_t i = 0; i < n; ++i) x_nn[i] = x_cur[i] + delta[i];
+            detail::residual_add_avx2(x_cur.data(), delta.data(), x_nn.data(), n);
             project_meas(x_nn, x_cur);
             if (cfg.use_box_constraint) {
                 constraints::apply_box(x_cur, cfg.box_min, cfg.box_max);

@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <span>
 #include <array>
@@ -17,13 +18,19 @@ namespace nn {
 class MemoryArena {
 public:
     explicit MemoryArena(size_t capacity_bytes, size_t default_alignment = 64)
-        : capacity_(align_up(capacity_bytes, default_alignment)),
+        : buffer_(nullptr),
+          capacity_(0),
           offset_(0),
           default_alignment_(default_alignment)
     {
-        if (default_alignment == 0 || (default_alignment & (default_alignment - 1)) != 0) {
+        if (default_alignment == 0 || (default_alignment & (default_alignment - 1u)) != 0u) {
             throw std::invalid_argument("MemoryArena alignment must be a power of 2.");
         }
+        const size_t min_bytes = (capacity_bytes == 0) ? default_alignment : capacity_bytes;
+        if (min_bytes > SIZE_MAX - (default_alignment - 1u)) {
+            throw std::bad_alloc();
+        }
+        capacity_ = align_up(min_bytes, default_alignment);
         void* ptr = std::aligned_alloc(default_alignment_, capacity_);
         if (!ptr) {
             throw std::bad_alloc();
@@ -63,12 +70,34 @@ public:
         return *this;
     }
 
-    /* Alloca un blocco grezzo allineato a `alignment` (32 o 64 byte) in O(1) */
+    /* Alloca un blocco grezzo allineato a `alignment` (potenza di 2) in O(1) */
     [[nodiscard]] void* allocate_bytes(size_t num_bytes, size_t alignment = 64) {
-        size_t aligned_offset = align_up(offset_, alignment);
-        if (aligned_offset + num_bytes > capacity_) {
+        if (alignment == 0 || (alignment & (alignment - 1u)) != 0u) {
+            throw std::invalid_argument("MemoryArena::allocate_bytes alignment must be a power of 2.");
+        }
+        if (!buffer_) {
             throw std::bad_alloc();
         }
+
+        const uintptr_t base_addr = reinterpret_cast<uintptr_t>(buffer_);
+        if (offset_ > UINTPTR_MAX - base_addr) {
+            throw std::bad_alloc();
+        }
+        const uintptr_t curr_addr = base_addr + offset_;
+        const uintptr_t mask = static_cast<uintptr_t>(alignment - 1u);
+        if (curr_addr > UINTPTR_MAX - mask) {
+            throw std::bad_alloc();
+        }
+        const uintptr_t aligned_addr = (curr_addr + mask) & ~mask;
+        const size_t padding = static_cast<size_t>(aligned_addr - curr_addr);
+        if (padding > capacity_ - offset_) {
+            throw std::bad_alloc();
+        }
+        const size_t aligned_offset = offset_ + padding;
+        if (num_bytes > capacity_ - aligned_offset) {
+            throw std::bad_alloc();
+        }
+
         void* ptr = buffer_ + aligned_offset;
         offset_ = aligned_offset + num_bytes;
         return ptr;
@@ -77,6 +106,11 @@ public:
     /* Alloca un array tipizzato di `count` elementi allineato a `alignment` */
     template <typename T>
     [[nodiscard]] T* allocate(size_t count, size_t alignment = 64) {
+        if constexpr (sizeof(T) > 0) {
+            if (count > SIZE_MAX / sizeof(T)) {
+                throw std::bad_alloc();
+            }
+        }
         return static_cast<T*>(allocate_bytes(count * sizeof(T), alignment));
     }
 
@@ -136,11 +170,11 @@ public:
     TensorView(T* data, size_t d0) noexcept
         : data_(data), dims_{d0, 1, 1}, rank_(1), size_(d0) {}
 
-    TensorView(T* data, size_t d0, size_t d1) noexcept
-        : data_(data), dims_{d0, d1, 1}, rank_(2), size_(d0 * d1) {}
+    TensorView(T* data, size_t d0, size_t d1)
+        : data_(data), dims_{d0, d1, 1}, rank_(2), size_(checked_mul(d0, d1)) {}
 
-    TensorView(T* data, size_t d0, size_t d1, size_t d2) noexcept
-        : data_(data), dims_{d0, d1, d2}, rank_(3), size_(d0 * d1 * d2) {}
+    TensorView(T* data, size_t d0, size_t d1, size_t d2)
+        : data_(data), dims_{d0, d1, d2}, rank_(3), size_(checked_mul(checked_mul(d0, d1), d2)) {}
 
     [[nodiscard]] T* data() noexcept { return data_; }
     [[nodiscard]] const T* data() const noexcept { return data_; }
@@ -169,10 +203,19 @@ public:
     }
 
     [[nodiscard]] bool is_aligned(size_t alignment = 32) const noexcept {
-        return (reinterpret_cast<uintptr_t>(data_) & (alignment - 1u)) == 0u;
+        return alignment != 0
+            && (alignment & (alignment - 1u)) == 0u
+            && (reinterpret_cast<uintptr_t>(data_) & (alignment - 1u)) == 0u;
     }
 
 private:
+    static constexpr size_t checked_mul(size_t a, size_t b) {
+        if (a != 0 && b > SIZE_MAX / a) {
+            throw std::overflow_error("TensorView dimension product overflow.");
+        }
+        return a * b;
+    }
+
     T* data_;
     std::array<size_t, 3> dims_;
     size_t rank_;

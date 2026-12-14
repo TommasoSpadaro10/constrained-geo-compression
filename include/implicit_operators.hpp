@@ -2,14 +2,23 @@
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
+#include <cstring>
 #include <span>
 #include <vector>
 #include <stdexcept>
 #include <algorithm>
 #include "memory_arena.hpp"
+#include "router_kernels.h"
 #include "space_filling_kernels.h"
 #include "implicit_operators_kernels.h"
 #include "neuron.hpp"
+
+void epilogue_fusion_avx2(
+    const float* x_range,
+    const float* x_neural,
+    const float* a_dagger_out,
+    float* x_out,
+    size_t size);
 
 namespace nn {
 
@@ -25,6 +34,9 @@ public:
     /* Dimensione del dominio x (N) e del codominio compresso y (M) */
     [[nodiscard]] virtual size_t domain_dim() const noexcept = 0;
     [[nodiscard]] virtual size_t range_dim() const noexcept = 0;
+
+    /* True iff rows of A form a tight orthonormal frame (A * A^T = I_M) */
+    [[nodiscard]] virtual bool is_tight_frame() const noexcept { return false; }
 
     /* y = A * x */
     virtual void forward(std::span<const float> x, std::span<float> y, MemoryArena& arena) const = 0;
@@ -43,24 +55,23 @@ public:
         std::span<float> x_out,
         MemoryArena& arena) const
     {
+        const size_t n = domain_dim();
+        if (x_range.size() != n || f_y.size() != n || x_out.size() != n) {
+            throw std::invalid_argument("LinearOperator::compose_range_nullspace dimension mismatch.");
+        }
         ArenaScope scope(arena);
         auto af = arena.allocate_span<float>(range_dim(), 64);
-        auto p_af = arena.allocate_span<float>(domain_dim(), 64);
+        auto p_af = arena.allocate_span<float>(n, 64);
         forward(f_y, af, arena);
         pinv(af, p_af, arena);
-        const size_t n = domain_dim();
-        for (size_t i = 0; i < n; ++i) {
-            x_out[i] = x_range[i] + (f_y[i] - p_af[i]);
-        }
+        epilogue_fusion_avx2(x_range.data(), f_y.data(), p_af.data(), x_out.data(), n);
     }
 
-    /* Snodo 4: Exact Euclidean projection onto the L_inf quantization tolerance box
+    /* Snodo 4: Projection onto the L_inf quantization tolerance box
      *   B_inf(y_center, half_width) = { x : ||A x - y_center||_inf <= half_width }
-     * For tight-frame operators (A A^T = I_M, e.g. SRHT):
-     *   z = A x_in,  z_proj = clamp(z, y_center - half_width, y_center + half_width)
-     *   x_out = x_in + A^+ (z_proj - z)
-     * Guarantees ||A x_out - y_center||_inf <= half_width while letting the neural prior
-     * move freely inside each quantization bin. Zero heap allocations (MemoryArena). */
+     * - Tight-frame operators (A A^T = I_M, e.g. SRHT): exact 1-step Euclidean projection.
+     * - General operators (e.g. RadonOperator): up to 4 iterative pinv-refinement steps.
+     * Zero heap allocations (MemoryArena). */
     virtual void project_linf_box(
         std::span<const float> x_in,
         std::span<const float> y_center,
@@ -68,23 +79,53 @@ public:
         std::span<float> x_out,
         MemoryArena& arena) const
     {
-        ArenaScope scope(arena);
         const size_t m = range_dim();
         const size_t n = domain_dim();
-        auto z     = arena.allocate_span<float>(m, 64);
-        auto dz    = arena.allocate_span<float>(m, 64);
-        auto corr  = arena.allocate_span<float>(n, 64);
-
-        forward(x_in, z, arena);
-        for (size_t i = 0; i < m; ++i) {
-            float lo = y_center[i] - half_width;
-            float hi = y_center[i] + half_width;
-            float z_clamped = std::clamp(z[i], lo, hi);
-            dz[i] = z_clamped - z[i];
+        if (x_in.size() != n || y_center.size() != m || x_out.size() != n) {
+            throw std::invalid_argument("LinearOperator::project_linf_box dimension mismatch.");
         }
-        pinv(dz, corr, arena);
-        for (size_t i = 0; i < n; ++i) {
-            x_out[i] = x_in[i] + corr[i];
+
+        const float hw = std::max(0.0f, half_width);
+        ArenaScope scope(arena);
+        auto z    = arena.allocate_span<float>(m, 64);
+        auto dz   = arena.allocate_span<float>(m, 64);
+        auto corr = arena.allocate_span<float>(n, 64);
+
+        if (is_tight_frame()) {
+            forward(x_in, z, arena);
+            for (size_t i = 0; i < m; ++i) {
+                float lo = y_center[i] - hw;
+                float hi = y_center[i] + hw;
+                float z_clamped = std::clamp(z[i], lo, hi);
+                dz[i] = z_clamped - z[i];
+            }
+            pinv(dz, corr, arena);
+            for (size_t i = 0; i < n; ++i) {
+                x_out[i] = x_in[i] + corr[i];
+            }
+            return;
+        }
+
+        if (x_in.data() != x_out.data() && n > 0) {
+            std::memcpy(x_out.data(), x_in.data(), n * sizeof(float));
+        }
+        for (size_t step = 0; step < 4; ++step) {
+            forward(x_out, z, arena);
+            float max_viol = 0.0f;
+            for (size_t i = 0; i < m; ++i) {
+                float lo = y_center[i] - hw;
+                float hi = y_center[i] + hw;
+                float d = std::clamp(z[i], lo, hi) - z[i];
+                dz[i] = d;
+                max_viol = std::max(max_viol, std::abs(d));
+            }
+            if (max_viol <= 1e-6f) {
+                break;
+            }
+            pinv(dz, corr, arena);
+            for (size_t i = 0; i < n; ++i) {
+                x_out[i] += corr[i];
+            }
         }
     }
 
@@ -98,26 +139,56 @@ public:
         std::span<float> x_out,
         MemoryArena& arena) const
     {
-        ArenaScope scope(arena);
         const size_t m = range_dim();
         const size_t n = domain_dim();
+        if (x_in.size() != n || y_signs.size() != m || x_out.size() != n) {
+            throw std::invalid_argument("LinearOperator::project_1bit_sign dimension mismatch.");
+        }
+
+        const float eff_margin = std::max(0.0f, margin);
+        ArenaScope scope(arena);
         auto z    = arena.allocate_span<float>(m, 64);
         auto dz   = arena.allocate_span<float>(m, 64);
         auto corr = arena.allocate_span<float>(n, 64);
 
-        forward(x_in, z, arena);
-        for (size_t i = 0; i < m; ++i) {
-            float s = (y_signs[i] >= 0.0f) ? 1.0f : -1.0f;
-            float signed_val = s * z[i];
-            if (signed_val < margin) {
-                dz[i] = s * (margin - signed_val);
-            } else {
-                dz[i] = 0.0f;
+        if (is_tight_frame()) {
+            forward(x_in, z, arena);
+            for (size_t i = 0; i < m; ++i) {
+                float s = (y_signs[i] >= 0.0f) ? 1.0f : -1.0f;
+                float signed_val = s * z[i];
+                dz[i] = (signed_val < eff_margin) ? (s * (eff_margin - signed_val)) : 0.0f;
             }
+            pinv(dz, corr, arena);
+            for (size_t i = 0; i < n; ++i) {
+                x_out[i] = x_in[i] + corr[i];
+            }
+            return;
         }
-        pinv(dz, corr, arena);
-        for (size_t i = 0; i < n; ++i) {
-            x_out[i] = x_in[i] + corr[i];
+
+        if (x_in.data() != x_out.data() && n > 0) {
+            std::memcpy(x_out.data(), x_in.data(), n * sizeof(float));
+        }
+        for (size_t step = 0; step < 4; ++step) {
+            forward(x_out, z, arena);
+            float max_viol = 0.0f;
+            for (size_t i = 0; i < m; ++i) {
+                float s = (y_signs[i] >= 0.0f) ? 1.0f : -1.0f;
+                float signed_val = s * z[i];
+                if (signed_val < eff_margin) {
+                    float gap = eff_margin - signed_val;
+                    dz[i] = s * gap;
+                    max_viol = std::max(max_viol, gap);
+                } else {
+                    dz[i] = 0.0f;
+                }
+            }
+            if (max_viol <= 1e-6f) {
+                break;
+            }
+            pinv(dz, corr, arena);
+            for (size_t i = 0; i < n; ++i) {
+                x_out[i] += corr[i];
+            }
         }
     }
 };
@@ -142,6 +213,7 @@ public:
 
     [[nodiscard]] size_t domain_dim() const noexcept override { return n_; }
     [[nodiscard]] size_t range_dim() const noexcept override { return m_; }
+    [[nodiscard]] bool is_tight_frame() const noexcept override { return true; }
 
     void forward(std::span<const float> x, std::span<float> y, MemoryArena& arena) const override {
         if (x.size() != n_ || y.size() != m_) {
@@ -208,16 +280,84 @@ public:
         : img_dim_(img_dim),
           num_angles_(num_angles),
           num_rays_(num_rays),
-          cg_iters_(cg_iters),
-          cos_q16_(num_angles),
-          sin_q16_(num_angles)
+          cg_iters_(cg_iters)
     {
-        constexpr double kPi = 3.14159265358979323846;
-        for (size_t a = 0; a < num_angles_; ++a) {
-            double theta = (kPi * static_cast<double>(a)) / static_cast<double>(num_angles_);
-            cos_q16_[a] = static_cast<int32_t>(std::llround(std::cos(theta) * 65536.0));
-            sin_q16_[a] = static_cast<int32_t>(std::llround(std::sin(theta) * 65536.0));
+        validate_dims(img_dim, num_angles, num_rays);
+        owned_cos_q16_.resize(num_angles_);
+        owned_sin_q16_.resize(num_angles_);
+        fill_trig_lut(owned_cos_q16_.data(), owned_sin_q16_.data(), num_angles_);
+        cos_ptr_ = owned_cos_q16_.data();
+        sin_ptr_ = owned_sin_q16_.data();
+    }
+
+    /* Zero-allocation Arena constructor for hot encode/decode loops */
+    RadonOperator(size_t img_dim, size_t num_angles, size_t num_rays, size_t cg_iters, MemoryArena& arena)
+        : img_dim_(img_dim),
+          num_angles_(num_angles),
+          num_rays_(num_rays),
+          cg_iters_(cg_iters)
+    {
+        validate_dims(img_dim, num_angles, num_rays);
+        int32_t* c_buf = arena.allocate<int32_t>(num_angles_, 64);
+        int32_t* s_buf = arena.allocate<int32_t>(num_angles_, 64);
+        fill_trig_lut(c_buf, s_buf, num_angles_);
+        cos_ptr_ = c_buf;
+        sin_ptr_ = s_buf;
+    }
+
+    RadonOperator(const RadonOperator& other)
+        : img_dim_(other.img_dim_),
+          num_angles_(other.num_angles_),
+          num_rays_(other.num_rays_),
+          cg_iters_(other.cg_iters_),
+          owned_cos_q16_(other.owned_cos_q16_),
+          owned_sin_q16_(other.owned_sin_q16_),
+          cos_ptr_(owned_cos_q16_.empty() ? other.cos_ptr_ : owned_cos_q16_.data()),
+          sin_ptr_(owned_sin_q16_.empty() ? other.sin_ptr_ : owned_sin_q16_.data())
+    {}
+
+    RadonOperator& operator=(const RadonOperator& other) {
+        if (this != &other) {
+            img_dim_ = other.img_dim_;
+            num_angles_ = other.num_angles_;
+            num_rays_ = other.num_rays_;
+            cg_iters_ = other.cg_iters_;
+            owned_cos_q16_ = other.owned_cos_q16_;
+            owned_sin_q16_ = other.owned_sin_q16_;
+            cos_ptr_ = owned_cos_q16_.empty() ? other.cos_ptr_ : owned_cos_q16_.data();
+            sin_ptr_ = owned_sin_q16_.empty() ? other.sin_ptr_ : owned_sin_q16_.data();
         }
+        return *this;
+    }
+
+    RadonOperator(RadonOperator&& other) noexcept
+        : img_dim_(other.img_dim_),
+          num_angles_(other.num_angles_),
+          num_rays_(other.num_rays_),
+          cg_iters_(other.cg_iters_),
+          owned_cos_q16_(std::move(other.owned_cos_q16_)),
+          owned_sin_q16_(std::move(other.owned_sin_q16_)),
+          cos_ptr_(owned_cos_q16_.empty() ? other.cos_ptr_ : owned_cos_q16_.data()),
+          sin_ptr_(owned_sin_q16_.empty() ? other.sin_ptr_ : owned_sin_q16_.data())
+    {
+        other.cos_ptr_ = nullptr;
+        other.sin_ptr_ = nullptr;
+    }
+
+    RadonOperator& operator=(RadonOperator&& other) noexcept {
+        if (this != &other) {
+            img_dim_ = other.img_dim_;
+            num_angles_ = other.num_angles_;
+            num_rays_ = other.num_rays_;
+            cg_iters_ = other.cg_iters_;
+            owned_cos_q16_ = std::move(other.owned_cos_q16_);
+            owned_sin_q16_ = std::move(other.owned_sin_q16_);
+            cos_ptr_ = owned_cos_q16_.empty() ? other.cos_ptr_ : owned_cos_q16_.data();
+            sin_ptr_ = owned_sin_q16_.empty() ? other.sin_ptr_ : owned_sin_q16_.data();
+            other.cos_ptr_ = nullptr;
+            other.sin_ptr_ = nullptr;
+        }
+        return *this;
     }
 
     [[nodiscard]] size_t domain_dim() const noexcept override { return img_dim_ * img_dim_; }
@@ -229,7 +369,7 @@ public:
             throw std::invalid_argument("RadonOperator::forward dimension mismatch.");
         }
         radon2d_forward_q16_16(
-            x.data(), y.data(), img_dim_, num_angles_, num_rays_, cos_q16_.data(), sin_q16_.data());
+            x.data(), y.data(), img_dim_, num_angles_, num_rays_, cos_ptr_, sin_ptr_);
     }
 
     void adjoint(std::span<const float> y, std::span<float> x, MemoryArena& arena) const override {
@@ -238,7 +378,7 @@ public:
             throw std::invalid_argument("RadonOperator::adjoint dimension mismatch.");
         }
         radon2d_adjoint_q16_16(
-            y.data(), x.data(), img_dim_, num_angles_, num_rays_, cos_q16_.data(), sin_q16_.data());
+            y.data(), x.data(), img_dim_, num_angles_, num_rays_, cos_ptr_, sin_ptr_);
     }
 
     void pinv(std::span<const float> y, std::span<float> x_range, MemoryArena& arena) const override {
@@ -246,10 +386,10 @@ public:
             throw std::invalid_argument("RadonOperator::pinv dimension mismatch.");
         }
         ArenaScope scope(arena);
-        float* scratch = arena.allocate<float>(4 * range_dim() + domain_dim(), 64);
+        float* scratch = arena.allocate<float>(4 * range_dim() + 2 * domain_dim(), 64);
         radon2d_pinv_cg_q16_16(
             y.data(), x_range.data(), img_dim_, num_angles_, num_rays_,
-            cos_q16_.data(), sin_q16_.data(), cg_iters_, scratch);
+            cos_ptr_, sin_ptr_, cg_iters_, scratch);
     }
 
     /* Filtered Back-Projection (Ram-Lak ramp filter + Q16.16 backprojection, zero heap allocs) */
@@ -261,16 +401,36 @@ public:
         float* scratch = arena.allocate<float>(range_dim(), 64);
         radon2d_fbp_q16_16(
             y.data(), x_fbp.data(), img_dim_, num_angles_, num_rays_,
-            cos_q16_.data(), sin_q16_.data(), scratch);
+            cos_ptr_, sin_ptr_, scratch);
     }
 
 private:
+    static void validate_dims(size_t img_dim, size_t num_angles, size_t num_rays) {
+        if (img_dim == 0 || img_dim >= 32768 || num_angles == 0 || num_rays == 0 || num_rays >= 32768) {
+            throw std::invalid_argument("RadonOperator: invalid dimensions (must be in [1, 32767] for Q16.16).");
+        }
+        if (num_angles > SIZE_MAX / num_rays) {
+            throw std::invalid_argument("RadonOperator: range dimension overflow.");
+        }
+    }
+
+    static void fill_trig_lut(int32_t* cos_out, int32_t* sin_out, size_t num_angles) noexcept {
+        constexpr double kPi = 3.14159265358979323846;
+        for (size_t a = 0; a < num_angles; ++a) {
+            double theta = (kPi * static_cast<double>(a)) / static_cast<double>(num_angles);
+            cos_out[a] = static_cast<int32_t>(std::llround(std::cos(theta) * 65536.0));
+            sin_out[a] = static_cast<int32_t>(std::llround(std::sin(theta) * 65536.0));
+        }
+    }
+
     size_t img_dim_;
     size_t num_angles_;
     size_t num_rays_;
     size_t cg_iters_;
-    std::vector<int32_t> cos_q16_;
-    std::vector<int32_t> sin_q16_;
+    std::vector<int32_t> owned_cos_q16_;
+    std::vector<int32_t> owned_sin_q16_;
+    const int32_t* cos_ptr_{nullptr};
+    const int32_t* sin_ptr_{nullptr};
 };
 
 /* ==========================================================================
@@ -301,22 +461,8 @@ inline void apply_cbf_safety(std::span<float> x, std::span<const uint8_t> safe_z
 
 } // namespace constraints
 
-/* ==========================================================================
- * Formato Binario per Pacchetti Compressi (Header + Payload Quantizzato 16-bit)
- * ========================================================================== */
-#pragma pack(push, 1)
-struct CompressedPacketHeader {
-    uint32_t magic{0x48595052}; /* "HYPR" */
-    uint16_t version{1};
-    uint8_t  curve_type{1};     /* 0 = Morton, 1 = Hilbert */
-    uint8_t  operator_type{0};  /* 0 = SRHT,   1 = Radon   */
-    uint32_t domain_dim{0};
-    uint32_t range_dim{0};
-    uint64_t seed{0};
-    float    scale{1.0f};
-    float    zero_point{0.0f};
-};
-#pragma pack(pop)
+/* Canonical 32-byte binary packet header from router_kernels.h */
+using ::CompressedPacketHeader;
 
 /* ==========================================================================
  * Decoder Generativo Vincolato (Range-Nullspace Decomposition):
@@ -329,7 +475,7 @@ public:
     RangeNullspaceDecoder(const LinearOperator& op, const NeuralNetwork& prior_net)
         : op_(op), prior_net_(prior_net) {}
 
-    /* Ricostruzione esatta con zero allocazioni nell'Arena per l'operatore */
+    /* Ricostruzione esatta con zero allocazioni heap (tutto su MemoryArena) */
     void reconstruct(
         std::span<const float> y,
         std::span<float> x_out,
@@ -345,15 +491,13 @@ public:
         auto x_range = arena.allocate_span<float>(n, 64);
         op_.pinv(y, x_range, arena);
 
-        /* 2. Prior neurale generativo f_theta(y) */
-        std::vector<float> f_vec = prior_net_.predict(y);
-        if (f_vec.size() != n) {
-            throw std::invalid_argument("Prior neural network output dimension must match domain_dim N.");
-        }
+        /* 2. Prior neurale generativo f_theta(y) con zero allocazioni heap */
+        auto f_buf = arena.allocate_span<float>(n, 64);
+        prior_net_.predict_into(y, f_buf, arena);
 
         /* 3. Proiezione ortogonale nel Null-Space con Epilogue Fusion:
          *    x_out = x_range + (I - A^+ A) f_theta(y) */
-        op_.compose_range_nullspace(x_range, f_vec, x_out, arena);
+        op_.compose_range_nullspace(x_range, f_buf, x_out, arena);
     }
 
     /* Overload zero-allocation completo quando f_theta(y) è già valutato su buffer Arena */
@@ -363,6 +507,9 @@ public:
         std::span<float> x_out,
         MemoryArena& arena) const
     {
+        if (y.size() != op_.range_dim() || f_y.size() != op_.domain_dim() || x_out.size() != op_.domain_dim()) {
+            throw std::invalid_argument("RangeNullspaceDecoder::reconstruct_from_prior dimension mismatch.");
+        }
         ArenaScope scope(arena);
         auto x_range = arena.allocate_span<float>(op_.domain_dim(), 64);
         op_.pinv(y, x_range, arena);

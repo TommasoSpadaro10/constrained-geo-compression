@@ -7,33 +7,47 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# Abilita ottimizzazioni HPC e istruzioni hardware x86_64 (AVX2, FMA, BMI2)
+# Default to Release build if not specified, and always enable -O3 for non-Debug builds
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Choose the type of build." FORCE)
+endif()
+
+add_compile_options($<$<NOT:$<CONFIG:Debug>>:-O3>)
+
+# Explicitly probe x86_64 hardware extensions (AVX2, FMA, BMI2)
 include(CheckCCompilerFlag)
 check_c_compiler_flag("-mavx2" COMPILER_SUPPORTS_AVX2)
+check_c_compiler_flag("-mfma"  COMPILER_SUPPORTS_FMA)
+check_c_compiler_flag("-mbmi2" COMPILER_SUPPORTS_BMI2)
+
 if(COMPILER_SUPPORTS_AVX2)
-    add_compile_options(-O3 -mavx2 -mfma -mbmi2)
+    add_compile_options(-mavx2)
+endif()
+if(COMPILER_SUPPORTS_FMA)
+    add_compile_options(-mfma)
+endif()
+if(COMPILER_SUPPORTS_BMI2)
+    add_compile_options(-mbmi2)
 endif()
 
 include_directories(include)
 
-# C Math, Space-Filling & Implicit Operator Kernels
-add_library(nn_kernels STATIC
+# Compile C11 kernels once as PIC object files and reuse in STATIC + SHARED targets
+add_library(nn_kernels_obj OBJECT
     src/activation_kernels.c
     src/space_filling_kernels.c
     src/implicit_operators_kernels.c
     src/router_kernels.c
     src/neural_inference_kernels.c
 )
+set_target_properties(nn_kernels_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+# C Math, Space-Filling & Implicit Operator Kernels (STATIC)
+add_library(nn_kernels STATIC $<TARGET_OBJECTS:nn_kernels_obj>)
 target_link_libraries(nn_kernels PUBLIC m)
 
-# Shared library for Python ctypes / PyTorch autograd bridge
-add_library(nn_kernels_shared SHARED
-    src/activation_kernels.c
-    src/space_filling_kernels.c
-    src/implicit_operators_kernels.c
-    src/router_kernels.c
-    src/neural_inference_kernels.c
-)
+# Shared library for Python ctypes / PyTorch autograd bridge (SHARED)
+add_library(nn_kernels_shared SHARED $<TARGET_OBJECTS:nn_kernels_obj>)
 target_link_libraries(nn_kernels_shared PUBLIC m)
 
 # C++ Neuron, Constrained Solver & Scientific Engine

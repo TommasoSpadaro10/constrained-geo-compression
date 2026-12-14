@@ -115,10 +115,10 @@ int main() {
     std::vector<uint8_t> safe_corridor(N, 0u);
     generate_3d_environment(world, safe_corridor, DIM);
 
-    std::vector<Drone> drones(K);
+    std::vector<Drone> init_drones(K);
     for (size_t k = 0; k < K; ++k) {
         float angle = 2.0f * 3.14159265f * static_cast<float>(k) / static_cast<float>(K);
-        drones[k] = {
+        init_drones[k] = {
             8.0f + 4.5f * std::cos(angle),
             8.0f + 4.5f * std::sin(angle),
             4.0f + 2.0f * static_cast<float>(k % 4),
@@ -130,6 +130,7 @@ int main() {
     }
 
     auto run_scenario = [&](double packet_loss_prob, const char* label) {
+        std::vector<Drone> drones = init_drones;
         std::mt19937 rng(2026);
         std::uniform_real_distribution<double> uni(0.0, 1.0);
 
@@ -156,10 +157,8 @@ int main() {
             std::fill(y_sum_radio.begin(), y_sum_radio.end(), 0.0f);
             std::fill(x_sum_gt_3d.begin(), x_sum_gt_3d.end(), 0.0f);
 
+            // Synchronously update all drone positions before Voronoi partitioning
             for (size_t k = 0; k < K; ++k) {
-                ++total_packets_sent;
-                bool dropped = (uni(rng) < packet_loss_prob);
-
                 auto& d = drones[k];
                 d.x = std::clamp(d.x + d.vx, 1.0f, static_cast<float>(DIM - 2));
                 d.y = std::clamp(d.y + d.vy, 1.0f, static_cast<float>(DIM - 2));
@@ -167,10 +166,15 @@ int main() {
                 if (d.x <= 1.0f || d.x >= DIM - 2) d.vx = -d.vx;
                 if (d.y <= 1.0f || d.y >= DIM - 2) d.vy = -d.vy;
                 if (d.z <= 1.0f || d.z >= DIM - 2) d.vz = -d.vz;
+            }
 
+            for (size_t k = 0; k < K; ++k) {
+                ++total_packets_sent;
+                bool dropped = (uni(rng) < packet_loss_prob);
                 if (dropped) continue;
                 ++total_packets_recv;
 
+                const auto& d = drones[k];
                 std::fill(local_3d.begin(), local_3d.end(), 0.0f);
                 const float r2 = d.sensor_radius * d.sensor_radius;
                 for (size_t z = 0; z < DIM; ++z) {
@@ -189,7 +193,11 @@ int main() {
                                     float jx = static_cast<float>(x) - drones[j].x;
                                     float jy = static_cast<float>(y) - drones[j].y;
                                     float jz = static_cast<float>(z) - drones[j].z;
-                                    if (jx * jx + jy * jy + jz * jz < dist2) { nearest = false; break; }
+                                    float j_dist2 = jx * jx + jy * jy + jz * jz;
+                                    if (j_dist2 < dist2 || (j_dist2 == dist2 && j < k)) {
+                                        nearest = false;
+                                        break;
+                                    }
                                 }
                                 if (nearest) {
                                     local_3d[idx] = world[idx];
@@ -238,13 +246,14 @@ int main() {
         }
 
         const double avg_ms = total_decode_ms / static_cast<double>(STEPS);
+        const double fps = (avg_ms > 1e-9) ? (1000.0 / avg_ms) : 0.0;
         std::cout << "\n[" << label << " | Packets: " << total_packets_recv << "/" << total_packets_sent
                   << " | ADMM v2 + Static Dispatch]\n";
         std::cout << "  Homomorphism ||sum(AX_i) - A(sum X_i)||_2 : " << std::scientific << std::setprecision(2) << max_homomorphism_err << "\n";
         std::cout << "  Hard Constraint ||A x_hat - y_sum||_2     : " << max_hard_constraint_err << "\n";
         std::cout << "  CBF Flight Corridor Violations (h(x) < 0) : " << cbf_violations << "\n";
         std::cout << "  Avg Global Decode Latency                 : " << std::fixed << std::setprecision(3) << avg_ms
-                  << " ms (" << std::setprecision(1) << (1000.0 / avg_ms) << " FPS)\n";
+                  << " ms (" << std::setprecision(1) << fps << " FPS)\n";
         std::cout << "  Occupancy Quality (Observed Map)          : PSNR=" << std::setprecision(2) << (sum_psnr / STEPS)
                   << " dB | Obstacle Recall=" << std::setprecision(3) << (sum_recall / STEPS)
                   << " | F1=" << (sum_f1 / STEPS) << "\n";

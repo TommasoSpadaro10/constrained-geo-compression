@@ -127,7 +127,7 @@ Il progetto adotta un'architettura stratificata a due livelli:
 
 ### 3.2 Flusso End-to-End di Codifica e Decodifica
 
-```mermaid
+```cpp
 flowchart LR
     subgraph Encoder ["Encoder Geometrico Veloce O(N log N)"]
         IN["Blocco Input 2D/3D (x)"] --> ROUTER["AnalyticalRouter\n(Hurst, Gini, Structure Tensor)"]

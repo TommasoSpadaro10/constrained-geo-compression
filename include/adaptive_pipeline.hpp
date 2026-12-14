@@ -6,11 +6,17 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <stdexcept>
 #include <type_traits>
+
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 
 #include "memory_arena.hpp"
 #include "implicit_operators.hpp"
 #include "analytical_router.hpp"
+#include "constrained_solver.hpp"
 #include "router_kernels.h"
 #include "space_filling_kernels.h"
 
@@ -25,14 +31,17 @@ enum class QuantMode : uint8_t {
     OneBit = 3
 };
 
-/// Quantizzazione scalare int8 simmetrica (con arrotondamento)
+/// Quantizzazione int8 simmetrica (protetta da subnormal/zero overflow)
 inline void quantize_to_int8(std::span<const float> in, std::span<int8_t> out, float& out_scale, float& out_offset) {
+    if (out.size() < in.size()) {
+        throw std::invalid_argument("quantize_to_int8: output span smaller than input.");
+    }
     float max_abs = 0.0f;
     for (float v : in) {
         max_abs = std::max(max_abs, std::abs(v));
     }
 
-    out_scale = (max_abs > 0.0f) ? (max_abs / 127.0f) : 1.0f;
+    out_scale = (max_abs > 1e-30f && std::isfinite(max_abs)) ? (max_abs / 127.0f) : 1.0f;
     out_offset = 0.0f;
     const float inv_scale = 1.0f / out_scale;
 
@@ -43,9 +52,23 @@ inline void quantize_to_int8(std::span<const float> in, std::span<int8_t> out, f
     }
 }
 
-/// Dequantizzazione scalare int8 simmetrica
+/// Dequantizzazione int8 simmetrica (AVX2 fast path + scalar tail)
 inline void dequantize_from_int8(std::span<const int8_t> in, std::span<float> out, float scale, float offset) {
-    for (size_t i = 0; i < in.size(); ++i) {
+    const size_t n = std::min(in.size(), out.size());
+    size_t i = 0;
+#ifdef __AVX2__
+    const __m256 vscale = _mm256_set1_ps(scale);
+    const __m256 voffset = _mm256_set1_ps(offset);
+    for (; i + 8 <= n; i += 8) {
+        int64_t raw8 = 0;
+        std::memcpy(&raw8, in.data() + i, sizeof(int64_t));
+        __m128i q8 = _mm_cvtsi64_si128(raw8);
+        __m256i q32 = _mm256_cvtepi8_epi32(q8);
+        __m256 qf = _mm256_cvtepi32_ps(q32);
+        _mm256_storeu_ps(out.data() + i, _mm256_fmadd_ps(qf, vscale, voffset));
+    }
+#endif
+    for (; i < n; ++i) {
         out[i] = static_cast<float>(in[i]) * scale + offset;
     }
 }
@@ -62,17 +85,21 @@ inline void quantize_to_int4(
     float& out_scale,
     float& out_half_width)
 {
+    const size_t n = in.size();
+    const size_t bytes = int4_packed_bytes(n);
+    if (out_packed.size() < bytes) {
+        throw std::invalid_argument("quantize_to_int4: output buffer smaller than packed byte count.");
+    }
+
     float max_abs = 0.0f;
     for (float v : in) {
         max_abs = std::max(max_abs, std::abs(v));
     }
 
-    out_scale = (max_abs > 0.0f) ? (max_abs / 7.0f) : 1.0f;
+    out_scale = (max_abs > 1e-30f && std::isfinite(max_abs)) ? (max_abs / 7.0f) : 1e-6f;
     out_half_width = 0.5f * out_scale;
     const float inv_scale = 1.0f / out_scale;
 
-    const size_t n = in.size();
-    const size_t bytes = int4_packed_bytes(n);
     std::fill(out_packed.begin(), out_packed.begin() + bytes, uint8_t{0});
 
     for (size_t i = 0; i < n; ++i) {
@@ -93,10 +120,31 @@ inline void dequantize_from_int4(
     float scale)
 {
     const size_t n = out.size();
-    for (size_t i = 0; i < n; ++i) {
+    if (in_packed.size() < int4_packed_bytes(n)) {
+        throw std::runtime_error("dequantize_from_int4: truncated packed INT4 buffer.");
+    }
+
+    size_t i = 0;
+#ifdef __AVX2__
+    const __m128i vmask_nibble = _mm_set1_epi8(0x0F);
+    const __m128i vbias_sign   = _mm_set1_epi8(0x08);
+    const __m256  vscale       = _mm256_set1_ps(scale);
+    for (; i + 8 <= n; i += 8) {
+        uint32_t raw4 = 0;
+        std::memcpy(&raw4, in_packed.data() + (i >> 1), sizeof(uint32_t));
+        __m128i packed4 = _mm_cvtsi32_si128(static_cast<int>(raw4));
+        __m128i lo = _mm_and_si128(packed4, vmask_nibble);
+        __m128i hi = _mm_and_si128(_mm_srli_epi16(packed4, 4), vmask_nibble);
+        __m128i nibbles = _mm_unpacklo_epi8(lo, hi);
+        __m128i signed8 = _mm_sub_epi8(_mm_xor_si128(nibbles, vbias_sign), vbias_sign);
+        __m256i q32 = _mm256_cvtepi8_epi32(signed8);
+        __m256 qf = _mm256_mul_ps(_mm256_cvtepi32_ps(q32), vscale);
+        _mm256_storeu_ps(out.data() + i, qf);
+    }
+#endif
+    for (; i < n; ++i) {
         uint8_t byte = in_packed[i >> 1];
         uint8_t nibble = ((i & 1u) == 0u) ? (byte & 0x0Fu) : ((byte >> 4) & 0x0Fu);
-        // Sign-extend 4-bit two's complement
         int8_t signed_q = (nibble & 0x08u) ? static_cast<int8_t>(nibble | 0xF0u) : static_cast<int8_t>(nibble);
         out[i] = static_cast<float>(signed_q) * scale;
     }
@@ -116,6 +164,9 @@ inline void quantize_to_1bit(
 {
     const size_t n = in.size();
     const size_t bytes = onebit_packed_bytes(n);
+    if (out_packed.size() < bytes) {
+        throw std::invalid_argument("quantize_to_1bit: output buffer smaller than packed byte count.");
+    }
     std::fill(out_packed.begin(), out_packed.begin() + bytes, uint8_t{0});
 
     double sum_abs = 0.0;
@@ -125,8 +176,13 @@ inline void quantize_to_1bit(
             out_packed[i >> 3] |= static_cast<uint8_t>(1u << (i & 7u));
         }
     }
-    out_scale = (n > 0 && sum_abs > 0.0) ? static_cast<float>(sum_abs / static_cast<double>(n)) : 1.0f;
-    out_margin = 0.05f * out_scale;
+    if (n == 0 || !(sum_abs > 1e-30) || !std::isfinite(sum_abs)) {
+        out_scale = 0.0f;
+        out_margin = 0.0f;
+    } else {
+        out_scale = static_cast<float>(sum_abs / static_cast<double>(n));
+        out_margin = 0.05f * out_scale;
+    }
 }
 
 inline void dequantize_from_1bit(
@@ -135,6 +191,13 @@ inline void dequantize_from_1bit(
     float scale)
 {
     const size_t n = out.size();
+    if (in_packed.size() < onebit_packed_bytes(n)) {
+        throw std::runtime_error("dequantize_from_1bit: truncated packed 1-bit buffer.");
+    }
+    if (scale == 0.0f) {
+        std::fill(out.begin(), out.end(), 0.0f);
+        return;
+    }
     for (size_t i = 0; i < n; ++i) {
         bool pos = ((in_packed[i >> 3] >> (i & 7u)) & 1u) != 0u;
         out[i] = pos ? scale : -scale;
@@ -165,8 +228,8 @@ inline void apply_pocs(
     }
 }
 
-/// Snodo 3: Helper ADMM (Alternating Direction Method of Multipliers)
-/// Risolve min_x I_{Ax=y}(x) + I_{[min,max]}(z) s.t. x = z tramite moltiplicatori di Lagrange u.
+/// Snodo 3: Helper Scaled ADMM (Alternating Direction Method of Multipliers)
+/// Risolve min_x I_{Ax=y}(x) + I_{[min,max]}(z) s.t. x = z tramite duale scalato u = lambda / rho.
 inline void apply_admm(
     const LinearOperator& op,
     std::span<const float> y,
@@ -177,6 +240,9 @@ inline void apply_admm(
     size_t max_iters = 5,
     float rho = 1.0f)
 {
+    if (!(rho > 0.0f && std::isfinite(rho))) {
+        throw std::invalid_argument("apply_admm: rho must be finite and > 0.");
+    }
     ArenaScope scope(arena);
     const size_t n = op.domain_dim();
     auto x_range = arena.allocate_span<float>(n, 64);
@@ -191,15 +257,11 @@ inline void apply_admm(
 
     for (size_t iter = 0; iter < max_iters; ++iter) {
         // x-update: proiezione nel sottospazio affine Ax = y di (z - u)
-        for (size_t i = 0; i < n; ++i) v[i] = z[i] - u[i];
+        detail::vec_sub_avx2(z.data(), u.data(), v.data(), n);
         op.compose_range_nullspace(x_range, v, x, arena);
 
-        // z-update & dual Lagrange multiplier u-update
-        for (size_t i = 0; i < n; ++i) {
-            float zi = std::clamp(x[i] + u[i], min_val, max_val);
-            z[i] = zi;
-            u[i] += rho * (x[i] - zi);
-        }
+        // z-update & scaled dual Lagrange multiplier u-update (u <- u + (x - z))
+        detail::admm_z_u_update_avx2(x.data(), z.data(), u.data(), n, min_val, max_val);
     }
 }
 
@@ -259,6 +321,141 @@ inline QuantMode extract_quant_mode(uint8_t flags) noexcept {
     return QuantMode::None;
 }
 
+/// Safe 3D and 2D Hilbert space-filling curve fold/unfold (eliminates 3D buffer overrun on 2D/1D blocks)
+inline void fold_hilbert_nd(std::span<const float> in, std::span<float> out, uint16_t grid_dim) {
+    const size_t n = in.size();
+    if (out.size() < n) {
+        throw std::invalid_argument("fold_hilbert_nd: output span smaller than input.");
+    }
+    if (n == 0) return;
+
+    auto is_pow2 = [](size_t v) noexcept -> bool {
+        return v >= 2u && (v & (v - 1u)) == 0u;
+    };
+    auto log2_exact = [](size_t v) noexcept -> uint32_t {
+        uint32_t b = 0;
+        while ((size_t{1} << b) < v) ++b;
+        return b;
+    };
+
+    if (is_pow2(grid_dim)) {
+        const uint32_t bits = log2_exact(grid_dim);
+        const size_t g = static_cast<size_t>(grid_dim);
+        if (bits <= 10u && n == g * g * g) {
+            if (bits >= 2u) {
+                hilbert3d_fold_tiled_avx2(in.data(), out.data(), bits);
+            } else {
+                hilbert3d_fold_scalar(in.data(), out.data(), bits);
+            }
+            return;
+        }
+        if (bits <= 16u && n == g * g) {
+            for (uint32_t y = 0; y < grid_dim; ++y) {
+                for (uint32_t x = 0; x < grid_dim; ++x) {
+                    uint32_t d = hilbert2d_xy2d_lut(bits, x, y);
+                    out[d] = in[static_cast<size_t>(y) * g + x];
+                }
+            }
+            return;
+        }
+    }
+
+    if ((n & (n - 1u)) == 0u) {
+        const uint32_t total_bits = log2_exact(n);
+        if (total_bits >= 3u && (total_bits % 3u == 0u) && (total_bits / 3u) <= 10u) {
+            const uint32_t b3 = total_bits / 3u;
+            if (b3 >= 2u) {
+                hilbert3d_fold_tiled_avx2(in.data(), out.data(), b3);
+            } else {
+                hilbert3d_fold_scalar(in.data(), out.data(), b3);
+            }
+            return;
+        }
+        if (total_bits >= 2u && (total_bits % 2u == 0u) && (total_bits / 2u) <= 16u) {
+            const uint32_t b2 = total_bits / 2u;
+            const uint32_t side = 1u << b2;
+            for (uint32_t y = 0; y < side; ++y) {
+                for (uint32_t x = 0; x < side; ++x) {
+                    uint32_t d = hilbert2d_xy2d_lut(b2, x, y);
+                    out[d] = in[static_cast<size_t>(y) * side + x];
+                }
+            }
+            return;
+        }
+    }
+
+    if (in.data() != out.data()) {
+        std::memcpy(out.data(), in.data(), n * sizeof(float));
+    }
+}
+
+inline void unfold_hilbert_nd(std::span<const float> in, std::span<float> out, uint16_t grid_dim) {
+    const size_t n = in.size();
+    if (out.size() < n) {
+        throw std::invalid_argument("unfold_hilbert_nd: output span smaller than input.");
+    }
+    if (n == 0) return;
+
+    auto is_pow2 = [](size_t v) noexcept -> bool {
+        return v >= 2u && (v & (v - 1u)) == 0u;
+    };
+    auto log2_exact = [](size_t v) noexcept -> uint32_t {
+        uint32_t b = 0;
+        while ((size_t{1} << b) < v) ++b;
+        return b;
+    };
+
+    if (is_pow2(grid_dim)) {
+        const uint32_t bits = log2_exact(grid_dim);
+        const size_t g = static_cast<size_t>(grid_dim);
+        if (bits <= 10u && n == g * g * g) {
+            if (bits >= 2u) {
+                hilbert3d_unfold_tiled_avx2(in.data(), out.data(), bits);
+            } else {
+                hilbert3d_unfold_scalar(in.data(), out.data(), bits);
+            }
+            return;
+        }
+        if (bits <= 16u && n == g * g) {
+            for (uint32_t y = 0; y < grid_dim; ++y) {
+                for (uint32_t x = 0; x < grid_dim; ++x) {
+                    uint32_t d = hilbert2d_xy2d_lut(bits, x, y);
+                    out[static_cast<size_t>(y) * g + x] = in[d];
+                }
+            }
+            return;
+        }
+    }
+
+    if ((n & (n - 1u)) == 0u) {
+        const uint32_t total_bits = log2_exact(n);
+        if (total_bits >= 3u && (total_bits % 3u == 0u) && (total_bits / 3u) <= 10u) {
+            const uint32_t b3 = total_bits / 3u;
+            if (b3 >= 2u) {
+                hilbert3d_unfold_tiled_avx2(in.data(), out.data(), b3);
+            } else {
+                hilbert3d_unfold_scalar(in.data(), out.data(), b3);
+            }
+            return;
+        }
+        if (total_bits >= 2u && (total_bits % 2u == 0u) && (total_bits / 2u) <= 16u) {
+            const uint32_t b2 = total_bits / 2u;
+            const uint32_t side = 1u << b2;
+            for (uint32_t y = 0; y < side; ++y) {
+                for (uint32_t x = 0; x < side; ++x) {
+                    uint32_t d = hilbert2d_xy2d_lut(b2, x, y);
+                    out[static_cast<size_t>(y) * side + x] = in[d];
+                }
+            }
+            return;
+        }
+    }
+
+    if (in.data() != out.data()) {
+        std::memcpy(out.data(), in.data(), n * sizeof(float));
+    }
+}
+
 /// Codificatore di compressione adattiva
 struct AdaptiveCompressionEncoder {
     static void encode(std::span<const float> input, ::CompressedPacketHeader& header, std::vector<uint8_t>& out_payload, MemoryArena& arena);
@@ -272,13 +469,27 @@ private:
 
 /// Decodificatore di compressione adattiva
 struct AdaptiveCompressionDecoder {
-    static void decode(const ::CompressedPacketHeader& header, std::span<const uint8_t> payload, std::span<float> out_reconstructed, MemoryArena& arena, float box_min = 0.0f, float box_max = 1.0f);
+    static void decode(
+        const ::CompressedPacketHeader& header,
+        std::span<const uint8_t> payload,
+        std::span<float> out_reconstructed,
+        MemoryArena& arena,
+        float box_min = 0.0f,
+        float box_max = 1.0f,
+        const ConstrainedSolver* neural_solver = nullptr);
 
 private:
     static void unpack_measurements(const ::CompressedPacketHeader& header, std::span<const uint8_t> payload, std::span<float> y_float, QuantMode qmode, float& out_tol);
 
     template <typename OpType, bool HasHilbert, bool HasPocs>
-    static void decode_pipeline(const ::CompressedPacketHeader& header, std::span<const uint8_t> payload, std::span<float> out_reconstructed, MemoryArena& arena, float box_min = 0.0f, float box_max = 1.0f);
+    static void decode_pipeline(
+        const ::CompressedPacketHeader& header,
+        std::span<const uint8_t> payload,
+        std::span<float> out_reconstructed,
+        MemoryArena& arena,
+        float box_min = 0.0f,
+        float box_max = 1.0f,
+        const ConstrainedSolver* neural_solver = nullptr);
 };
 
 inline void AdaptiveCompressionEncoder::pack_measurements(
@@ -296,8 +507,10 @@ inline void AdaptiveCompressionEncoder::pack_measurements(
         auto y_int8 = arena.allocate_span<int8_t>(m, 64);
         quantize_to_int8(y_float, y_int8, scale, offset);
         half_width = 0.5f * scale;
-        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(y_int8.data());
-        out_payload.insert(out_payload.end(), bytes, bytes + m);
+        if (m > 0) {
+            const uint8_t* bytes = reinterpret_cast<const uint8_t*>(y_int8.data());
+            out_payload.insert(out_payload.end(), bytes, bytes + m);
+        }
     } else if (qmode == QuantMode::Int4) {
         const size_t nbytes = int4_packed_bytes(m);
         auto y_packed = arena.allocate_span<uint8_t>(nbytes, 64);
@@ -309,8 +522,10 @@ inline void AdaptiveCompressionEncoder::pack_measurements(
         quantize_to_1bit(y_float, y_packed, scale, half_width);
         out_payload.insert(out_payload.end(), y_packed.begin(), y_packed.end());
     } else {
-        const uint8_t* ptr = reinterpret_cast<const uint8_t*>(y_float.data());
-        out_payload.insert(out_payload.end(), ptr, ptr + (m * sizeof(float)));
+        if (m > 0) {
+            const uint8_t* ptr = reinterpret_cast<const uint8_t*>(y_float.data());
+            out_payload.insert(out_payload.end(), ptr, ptr + (m * sizeof(float)));
+        }
     }
 
     std::memcpy(&header.quant_scale, &scale, sizeof(float));
@@ -329,69 +544,110 @@ inline void AdaptiveCompressionDecoder::unpack_measurements(
     std::memcpy(&scale, &header.quant_scale, sizeof(float));
     std::memcpy(&offset, &header.quant_offset, sizeof(float));
     std::memcpy(&out_tol, &header.tolerance_half_width, sizeof(float));
+    if (!std::isfinite(scale) || !std::isfinite(offset) || !std::isfinite(out_tol) ||
+        scale < 0.0f || out_tol < 0.0f) {
+        throw std::runtime_error("AdaptiveCompressionDecoder: invalid quantization metadata in HYPR header.");
+    }
 
     const size_t m = y_float.size();
     if (qmode == QuantMode::Int8) {
+        if (payload.size() < m) {
+            throw std::runtime_error("AdaptiveCompressionDecoder: truncated INT8 payload.");
+        }
         const int8_t* q_ptr = reinterpret_cast<const int8_t*>(payload.data());
         dequantize_from_int8(std::span<const int8_t>(q_ptr, m), y_float, scale, offset);
     } else if (qmode == QuantMode::Int4) {
+        if (payload.size() < int4_packed_bytes(m)) {
+            throw std::runtime_error("AdaptiveCompressionDecoder: truncated INT4 payload.");
+        }
         dequantize_from_int4(payload, y_float, scale);
     } else if (qmode == QuantMode::OneBit) {
+        if (payload.size() < onebit_packed_bytes(m)) {
+            throw std::runtime_error("AdaptiveCompressionDecoder: truncated 1-bit payload.");
+        }
         dequantize_from_1bit(payload, y_float, scale);
     } else {
-        const float* f_ptr = reinterpret_cast<const float*>(payload.data());
-        std::copy(f_ptr, f_ptr + m, y_float.begin());
+        if (m > SIZE_MAX / sizeof(float) || payload.size() < m * sizeof(float)) {
+            throw std::runtime_error("AdaptiveCompressionDecoder: truncated FP32 payload.");
+        }
+        if (m > 0) {
+            std::memcpy(y_float.data(), payload.data(), m * sizeof(float));
+        }
     }
 }
 
-inline void AdaptiveCompressionEncoder::encode(std::span<const float> input, ::CompressedPacketHeader& header, std::vector<uint8_t>& out_payload, MemoryArena& arena) {
+inline void AdaptiveCompressionEncoder::encode(
+    std::span<const float> input,
+    ::CompressedPacketHeader& header,
+    std::vector<uint8_t>& out_payload,
+    MemoryArena& arena)
+{
     if (header.flags & OPERATOR_RADON) {
         encode_pipeline<RadonOperator, false>(input, header, out_payload, arena);
-    } else if (header.flags & OPERATOR_HILBERT) {
-        encode_pipeline<SRHTOperator, true>(input, header, out_payload, arena);
-    } else if (header.flags & OPERATOR_CS_HADAMARD) {
-        encode_pipeline<SRHTOperator, false>(input, header, out_payload, arena);
+    } else if (header.flags & (OPERATOR_CS_HADAMARD | OPERATOR_HILBERT)) {
+        if (header.flags & OPERATOR_HILBERT) {
+            encode_pipeline<SRHTOperator, true>(input, header, out_payload, arena);
+        } else {
+            encode_pipeline<SRHTOperator, false>(input, header, out_payload, arena);
+        }
     } else {
+        header.original_size = static_cast<uint32_t>(input.size());
+        header.compressed_measurements = static_cast<uint32_t>(input.size());
         pack_measurements(input, extract_quant_mode(header.flags), header, out_payload, arena);
     }
 }
 
 template <typename OpType, bool HasHilbert>
-inline void AdaptiveCompressionEncoder::encode_pipeline(std::span<const float> input, ::CompressedPacketHeader& header, std::vector<uint8_t>& out_payload, MemoryArena& arena) {
+inline void AdaptiveCompressionEncoder::encode_pipeline(
+    std::span<const float> input,
+    ::CompressedPacketHeader& header,
+    std::vector<uint8_t>& out_payload,
+    MemoryArena& arena)
+{
     ArenaScope scope(arena);
     const QuantMode qmode = extract_quant_mode(header.flags);
     std::span<const float> x_in = input;
 
     if constexpr (HasHilbert) {
-        uint32_t bits = 0;
-        while ((1u << bits) < header.grid_dim) ++bits;
         auto hilbert_buf = arena.allocate_span<float>(input.size(), 64);
-        if (bits >= 2) {
-            hilbert3d_fold_tiled_avx2(input.data(), hilbert_buf.data(), bits);
-        } else {
-            hilbert3d_fold_scalar(input.data(), hilbert_buf.data(), bits);
-        }
+        fold_hilbert_nd(input, hilbert_buf, header.grid_dim);
         x_in = hilbert_buf;
     }
 
     if constexpr (std::is_same_v<OpType, SRHTOperator>) {
         const size_t n = input.size();
-        const size_t m = header.compressed_measurements;
-        const uint64_t seed = header.rademacher_seed ? header.rademacher_seed : 0xCAFEBABE12345678ULL;
+        const size_t m = (header.compressed_measurements > 0)
+            ? static_cast<size_t>(header.compressed_measurements)
+            : n;
+        const uint64_t seed = header.rademacher_seed
+            ? static_cast<uint64_t>(header.rademacher_seed)
+            : 0xCAFEBABE12345678ULL;
         SRHTOperator op(n, m, seed, true);
+        header.original_size = static_cast<uint32_t>(n);
+        header.compressed_measurements = static_cast<uint32_t>(m);
+
         auto y_float = arena.allocate_span<float>(m, 64);
         op.forward(x_in, y_float, arena);
         pack_measurements(y_float, qmode, header, out_payload, arena);
     } else if constexpr (std::is_same_v<OpType, RadonOperator>) {
         const size_t img_dim = header.grid_dim;
+        if (img_dim == 0) {
+            throw std::invalid_argument("AdaptiveCompressionEncoder: Radon requires grid_dim > 0.");
+        }
         const size_t slice_elems = img_dim * img_dim;
-        const size_t num_slices = (slice_elems > 0 && input.size() >= slice_elems) ? (input.size() / slice_elems) : 1;
+        if (input.size() < slice_elems || (input.size() % slice_elems) != 0) {
+            throw std::invalid_argument("AdaptiveCompressionEncoder: input size must be a positive multiple of grid_dim^2 for Radon.");
+        }
+        const size_t num_slices = input.size() / slice_elems;
         const size_t num_angles = 8;
-        const size_t target_per_slice = (header.compressed_measurements > 0) ? (header.compressed_measurements / num_slices) : (num_angles * img_dim);
+        const size_t target_per_slice = (header.compressed_measurements > 0)
+            ? (static_cast<size_t>(header.compressed_measurements) / num_slices)
+            : (num_angles * img_dim);
         const size_t num_rays = std::max<size_t>(1, target_per_slice / num_angles);
 
-        RadonOperator op(img_dim, num_angles, num_rays, 64);
+        RadonOperator op(img_dim, num_angles, num_rays, 64, arena);
         const size_t total_m = num_slices * op.range_dim();
+        header.original_size = static_cast<uint32_t>(input.size());
         header.compressed_measurements = static_cast<uint32_t>(total_m);
 
         auto y_all = arena.allocate_span<float>(total_m, 64);
@@ -411,27 +667,33 @@ inline void AdaptiveCompressionDecoder::decode(
     std::span<float> out_reconstructed,
     MemoryArena& arena,
     float box_min,
-    float box_max)
+    float box_max,
+    const ConstrainedSolver* neural_solver)
 {
     const bool has_pocs = (header.flags & CONSTRAINT_POCS) != 0;
     const bool has_hilbert = (header.flags & OPERATOR_HILBERT) != 0;
 
     if (header.flags & OPERATOR_RADON) {
-        if (has_pocs) decode_pipeline<RadonOperator, false, true>(header, payload, out_reconstructed, arena, box_min, box_max);
-        else          decode_pipeline<RadonOperator, false, false>(header, payload, out_reconstructed, arena, box_min, box_max);
-    } else if (header.flags & OPERATOR_CS_HADAMARD) {
+        if (has_pocs) decode_pipeline<RadonOperator, false, true>(header, payload, out_reconstructed, arena, box_min, box_max, neural_solver);
+        else          decode_pipeline<RadonOperator, false, false>(header, payload, out_reconstructed, arena, box_min, box_max, neural_solver);
+    } else if (header.flags & (OPERATOR_CS_HADAMARD | OPERATOR_HILBERT)) {
         if (has_hilbert) {
-            if (has_pocs) decode_pipeline<SRHTOperator, true, true>(header, payload, out_reconstructed, arena, box_min, box_max);
-            else          decode_pipeline<SRHTOperator, true, false>(header, payload, out_reconstructed, arena, box_min, box_max);
+            if (has_pocs) decode_pipeline<SRHTOperator, true, true>(header, payload, out_reconstructed, arena, box_min, box_max, neural_solver);
+            else          decode_pipeline<SRHTOperator, true, false>(header, payload, out_reconstructed, arena, box_min, box_max, neural_solver);
         } else {
-            if (has_pocs) decode_pipeline<SRHTOperator, false, true>(header, payload, out_reconstructed, arena, box_min, box_max);
-            else          decode_pipeline<SRHTOperator, false, false>(header, payload, out_reconstructed, arena, box_min, box_max);
+            if (has_pocs) decode_pipeline<SRHTOperator, false, true>(header, payload, out_reconstructed, arena, box_min, box_max, neural_solver);
+            else          decode_pipeline<SRHTOperator, false, false>(header, payload, out_reconstructed, arena, box_min, box_max, neural_solver);
         }
     } else {
+        const size_t n = header.original_size ? static_cast<size_t>(header.original_size) : out_reconstructed.size();
+        if (out_reconstructed.size() < n) {
+            throw std::invalid_argument("AdaptiveCompressionDecoder: output buffer smaller than original_size.");
+        }
+        auto out_sub = out_reconstructed.subspan(0, n);
         float tol = 0.0f;
-        unpack_measurements(header, payload, out_reconstructed, extract_quant_mode(header.flags), tol);
+        unpack_measurements(header, payload, out_sub, extract_quant_mode(header.flags), tol);
         if (has_pocs) {
-            constraints::apply_box(out_reconstructed, box_min, box_max);
+            constraints::apply_box(out_sub, box_min, box_max);
         }
     }
 }
@@ -443,11 +705,16 @@ inline void AdaptiveCompressionDecoder::decode_pipeline(
     std::span<float> out_reconstructed,
     MemoryArena& arena,
     float box_min,
-    float box_max)
+    float box_max,
+    const ConstrainedSolver* neural_solver)
 {
     ArenaScope scope(arena);
     const QuantMode qmode = extract_quant_mode(header.flags);
-    const size_t m = header.compressed_measurements;
+    const size_t n = header.original_size ? static_cast<size_t>(header.original_size) : out_reconstructed.size();
+    if (out_reconstructed.size() < n) {
+        throw std::invalid_argument("AdaptiveCompressionDecoder: out_reconstructed smaller than original_size.");
+    }
+    const size_t m = header.compressed_measurements ? static_cast<size_t>(header.compressed_measurements) : n;
     auto y_float = arena.allocate_span<float>(m, 64);
     float tol_half_width = 0.0f;
     unpack_measurements(header, payload, y_float, qmode, tol_half_width);
@@ -476,42 +743,85 @@ inline void AdaptiveCompressionDecoder::decode_pipeline(
         }
     };
 
+    auto try_solve_neural = [&](const OpType& op, std::span<const float> y_m, std::span<float> x_rec) -> bool {
+        if (!neural_solver || neural_solver->weights().empty()) {
+            return false;
+        }
+        const size_t dom_n = op.domain_dim();
+        size_t side = 0;
+        if (neural_solver->weights().is_2d()) {
+            side = static_cast<size_t>(std::llround(std::sqrt(static_cast<double>(dom_n))));
+            if (side == 0 || side * side != dom_n) {
+                return false;
+            }
+        }
+
+        ConstrainedSolver::Config cfg{};
+        cfg.use_box_constraint = HasPocs;
+        cfg.box_min = box_min;
+        cfg.box_max = box_max;
+        cfg.enforce_final_nullspace = true;
+        cfg.one_bit_mode = (qmode == QuantMode::OneBit);
+        cfg.measurement_tolerance = (qmode == QuantMode::Int4 || qmode == QuantMode::OneBit) ? tol_half_width : 0.0f;
+        cfg.use_admm = (HasPocs && neural_solver->weights().in_channels() == 2u);
+        if (neural_solver->weights().is_2d()) {
+            cfg.spatial_height = side;
+            cfg.spatial_width = side;
+        }
+        neural_solver->solve_static(op, y_m, x_rec, arena, cfg);
+        return true;
+    };
+
     if constexpr (std::is_same_v<OpType, SRHTOperator>) {
-        const size_t n = header.original_size ? header.original_size : out_reconstructed.size();
-        const uint64_t seed = header.rademacher_seed ? header.rademacher_seed : 0xCAFEBABE12345678ULL;
+        const uint64_t seed = header.rademacher_seed
+            ? static_cast<uint64_t>(header.rademacher_seed)
+            : 0xCAFEBABE12345678ULL;
         SRHTOperator op(n, m, seed, true);
         auto x_rec = arena.allocate_span<float>(n, 64);
-        op.pinv(y_float, x_rec, arena);
 
-        apply_measurement_refinement(op, y_float, x_rec);
+        if (!try_solve_neural(op, y_float, x_rec)) {
+            op.pinv(y_float, x_rec, arena);
+            apply_measurement_refinement(op, y_float, x_rec);
+        }
 
         if constexpr (HasHilbert) {
-            uint32_t bits = 0;
-            while ((1u << bits) < header.grid_dim) ++bits;
-            if (bits >= 2) {
-                hilbert3d_unfold_tiled_avx2(x_rec.data(), out_reconstructed.data(), bits);
-            } else {
-                hilbert3d_unfold_scalar(x_rec.data(), out_reconstructed.data(), bits);
-            }
+            unfold_hilbert_nd(x_rec, out_reconstructed.subspan(0, n), header.grid_dim);
         } else {
             std::copy(x_rec.begin(), x_rec.end(), out_reconstructed.begin());
         }
     } else if constexpr (std::is_same_v<OpType, RadonOperator>) {
         const size_t img_dim = header.grid_dim;
+        if (img_dim == 0) {
+            throw std::invalid_argument("AdaptiveCompressionDecoder: Radon requires grid_dim > 0.");
+        }
         const size_t slice_elems = img_dim * img_dim;
-        const size_t n = header.original_size ? header.original_size : out_reconstructed.size();
-        const size_t num_slices = (slice_elems > 0 && n >= slice_elems) ? (n / slice_elems) : 1;
+        if (n < slice_elems || (n % slice_elems) != 0) {
+            throw std::invalid_argument("AdaptiveCompressionDecoder: original_size must be a positive multiple of grid_dim^2 for Radon.");
+        }
+        const size_t num_slices = n / slice_elems;
+        if (m == 0 || (m % num_slices) != 0) {
+            throw std::invalid_argument("AdaptiveCompressionDecoder: compressed_measurements mismatch for Radon slices.");
+        }
         const size_t num_angles = 8;
-        const size_t m_per_slice = (m > 0) ? (m / num_slices) : (num_angles * img_dim);
-        const size_t num_rays = std::max<size_t>(1, m_per_slice / num_angles);
+        const size_t m_per_slice = m / num_slices;
+        if (m_per_slice == 0 || (m_per_slice % num_angles) != 0) {
+            throw std::invalid_argument("AdaptiveCompressionDecoder: Radon slice measurements not divisible by num_angles.");
+        }
+        const size_t num_rays = m_per_slice / num_angles;
 
-        RadonOperator op(img_dim, num_angles, num_rays, 64);
+        RadonOperator op(img_dim, num_angles, num_rays, 64, arena);
         auto x_slice = arena.allocate_span<float>(op.domain_dim(), 64);
 
         for (size_t s = 0; s < num_slices; ++s) {
             auto y_slice = y_float.subspan(s * op.range_dim(), op.range_dim());
-            op.pinv(y_slice, x_slice, arena);
-            apply_measurement_refinement(op, y_slice, x_slice);
+            if (!try_solve_neural(op, y_slice, x_slice)) {
+                if ((header.flags & RECON_CG) != 0 || num_rays != img_dim) {
+                    op.pinv(y_slice, x_slice, arena);
+                } else {
+                    op.fbp(y_slice, x_slice, arena);
+                }
+                apply_measurement_refinement(op, y_slice, x_slice);
+            }
             std::copy(x_slice.begin(), x_slice.end(), out_reconstructed.begin() + s * slice_elems);
         }
     }

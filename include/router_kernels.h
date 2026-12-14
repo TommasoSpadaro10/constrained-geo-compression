@@ -68,7 +68,12 @@ typedef struct {
 } CompressedPacketHeader;
 #pragma pack(pop)
 
-// Function signatures for router kernels
+// Scalar reference function signatures for router kernels
+void kernel_autocorrelation_hurst_scalar(const float* data, size_t size, BlockAnalyticsMetrics* metrics);
+void kernel_spectral_gini_scalar(const float* data, size_t size, BlockAnalyticsMetrics* metrics);
+void kernel_structure_tensor_anisotropy_scalar(const float* data, size_t dim_x, size_t dim_y, size_t dim_z, BlockAnalyticsMetrics* metrics);
+
+// Function signatures for router kernels (AVX2-accelerated with Scalar fallback)
 void kernel_autocorrelation_hurst_decision(const float* data, size_t size, BlockAnalyticsMetrics* metrics);
 void kernel_spectral_gini_decision(const float* data, size_t size, BlockAnalyticsMetrics* metrics);
 void kernel_structure_tensor_anisotropy_decision(const float* data, size_t dim_x, size_t dim_y, size_t dim_z, BlockAnalyticsMetrics* metrics);
