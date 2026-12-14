@@ -122,27 +122,27 @@ int run_model_benchmark(const std::string& name, const std::string& weights_rel,
 }
 
 void run_ensemble_bayesian(nn::MemoryArena& arena) {
-    nn::NeuralNetwork netC = nn::NeuralNetwork::load_nnbw(resolve_path("models/wine_best_ModelC.bin"));
-    nn::NeuralNetwork netD = nn::NeuralNetwork::load_nnbw(resolve_path("models/wine_best_ModelD.bin"));
-    WineTestDataset ds = load_ref_dataset(resolve_path("benchmarks/04_wine_inference/wine_test_ref_ModelC.bin"));
+    nn::NeuralNetwork net1 = nn::NeuralNetwork::load_nnbw(resolve_path("models/wine_ncl1.bin"));
+    nn::NeuralNetwork net2 = nn::NeuralNetwork::load_nnbw(resolve_path("models/wine_ncl2.bin"));
+    WineTestDataset ds = load_ref_dataset(resolve_path("benchmarks/04_wine_inference/wine_test_ref_ncl1.bin"));
 
     const size_t N = ds.num_samples;
     const size_t F = ds.num_features;
     const size_t C = ds.num_classes;
-    constexpr float BAYES_TAU = 0.3810f;
+    constexpr float BAYES_TAU = 0.3010f; // Calibrated Soft NCL Blend threshold
 
-    std::vector<float> pC(C), pD(C);
+    std::vector<float> p1(C), p2(C);
     size_t tp = 0, tn = 0, fp = 0, fn = 0;
 
     auto t0 = std::chrono::high_resolution_clock::now();
     for (size_t i = 0; i < N; ++i) {
         std::span<const float> x(ds.features.data() + i * F, F);
-        netC.predict_into(x, pC, arena);
-        netD.predict_into(x, pD, arena);
+        net1.predict_into(x, p1, arena);
+        net2.predict_into(x, p2, arena);
 
         float p_good = 0.0f;
         for (size_t c = 5; c < C; ++c) {
-            p_good += 0.5f * (pC[c] + pD[c]);
+            p_good += 0.5f * (p1[c] + p2[c]);
         }
         bool pg = (p_good >= BAYES_TAU);
         bool yg = (ds.labels[i] >= 5);
@@ -154,7 +154,7 @@ void run_ensemble_bayesian(nn::MemoryArena& arena) {
     auto t1 = std::chrono::high_resolution_clock::now();
     double us_per_sample = std::chrono::duration<double, std::micro>(t1 - t0).count() / static_cast<double>(N);
 
-    std::cout << "\n[Ensemble ModelC + ModelD | Bayesian Risk Threshold tau=" << BAYES_TAU << "]\n";
+    std::cout << "\n[NCL Ensemble Net1 + Net2 | Calibrated Soft Blend tau=" << BAYES_TAU << "]\n";
     std::cout << std::fixed << std::setprecision(2);
     std::cout << "  Binary Quality Accuracy (>=5, 0-idx): " << (100.0 * (tp + tn) / N)
               << "% (TP=" << tp << " TN=" << tn << " FP=" << fp << " FN=" << fn << ")\n";
@@ -163,10 +163,10 @@ void run_ensemble_bayesian(nn::MemoryArena& arena) {
 
 /* End-to-End evaluation of constrained-geo-compression on real Wine sensor batches:
  * Pack 16 wines x 12 features into 256-dim block (16x16), compress with SRHT (+ INT8/INT4),
- * reconstruct with ConstrainedSolver (Range-Nullspace / L_inf box), and classify with best model (0.1.0). */
+ * reconstruct with ConstrainedSolver (Range-Nullspace / L_inf box), and classify with best NCL Net2 (84.31%). */
 void run_compression_downstream_eval(nn::MemoryArena& arena) {
-    nn::NeuralNetwork clf = nn::NeuralNetwork::load_nnbw(resolve_path("models/wine_model_0_1_0.bin"));
-    WineTestDataset ds = load_ref_dataset(resolve_path("benchmarks/04_wine_inference/wine_test_ref_0_1_0.bin"));
+    nn::NeuralNetwork clf = nn::NeuralNetwork::load_nnbw(resolve_path("models/wine_ncl2.bin"));
+    WineTestDataset ds = load_ref_dataset(resolve_path("benchmarks/04_wine_inference/wine_test_ref_ncl2.bin"));
     nn::UnrolledWeights prior = nn::UnrolledWeights::load_mmap(resolve_path("models/unrolled_weights.bin"));
     nn::ConstrainedSolver solver(prior);
 
@@ -193,9 +193,9 @@ void run_compression_downstream_eval(nn::MemoryArena& arena) {
     };
 
     std::cout << "\n========================================================================================\n";
-    std::cout << "  END-TO-END CONSTRAINED-GEO-COMPRESSION -> WINE QUALITY DOWNSTREAM INFERENCE (wine_0.1.0)\n";
+    std::cout << "  END-TO-END CONSTRAINED-GEO-COMPRESSION -> WINE QUALITY DOWNSTREAM INFERENCE (NCL Net2)\n";
     std::cout << "========================================================================================\n";
-    std::cout << "  Baseline (Uncompressed 1.00x): Binary Acc = 79.48% | Exact Acc = 67.75%\n";
+    std::cout << "  Baseline (Uncompressed 1.00x): Binary Acc = 84.31% | Exact Acc = 71.57%\n";
     std::cout << "----------------------------------------------------------------------------------------\n";
 
     std::vector<float> probs(C);
@@ -285,13 +285,10 @@ int main() {
 
     nn::MemoryArena arena(2 * 1024 * 1024, 64);
 
-    if (run_model_benchmark("Wine best_ModelC", "models/wine_best_ModelC.bin", "benchmarks/04_wine_inference/wine_test_ref_ModelC.bin", arena) != 0) {
+    if (run_model_benchmark("Wine NCL Net1", "models/wine_ncl1.bin", "benchmarks/04_wine_inference/wine_test_ref_ncl1.bin", arena) != 0) {
         return 1;
     }
-    if (run_model_benchmark("Wine best_ModelD", "models/wine_best_ModelD.bin", "benchmarks/04_wine_inference/wine_test_ref_ModelD.bin", arena) != 0) {
-        return 1;
-    }
-    if (run_model_benchmark("Wine model_0.1.0", "models/wine_model_0_1_0.bin", "benchmarks/04_wine_inference/wine_test_ref_0_1_0.bin", arena) != 0) {
+    if (run_model_benchmark("Wine NCL Net2", "models/wine_ncl2.bin", "benchmarks/04_wine_inference/wine_test_ref_ncl2.bin", arena) != 0) {
         return 1;
     }
     run_ensemble_bayesian(arena);
