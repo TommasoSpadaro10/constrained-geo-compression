@@ -188,6 +188,26 @@ int main() {
         double bytes = (IC * H * W + OC * H * W + OC * IC * K * K) * 4.0;
         entries.push_back({"conv2d_forward_avx2 (12x12)", flops, bytes, std::chrono::duration<double>(t1 - t0).count() / R});
     }
+    {
+        nn::ArenaScope s(arena);
+        constexpr size_t B = 64, IN = 128, OUT = 128;
+        auto x = arena.allocate_span<float>(B * IN, 64);
+        auto w = arena.allocate_span<float>(OUT * IN, 64);
+        auto b = arena.allocate_span<float>(OUT, 64);
+        auto y = arena.allocate_span<float>(B * OUT, 64);
+        std::fill(x.begin(), x.end(), 0.5f);
+        std::fill(w.begin(), w.end(), 0.1f);
+        std::fill(b.begin(), b.end(), 0.0f);
+        constexpr int R = 200;
+        auto t0 = std::chrono::high_resolution_clock::now();
+        for (int r = 0; r < R; ++r) {
+            linear_batch_forward_fused_avx2(x.data(), w.data(), b.data(), y.data(), B, IN, OUT, NN_ACT_RELU, 0.0f);
+        }
+        auto t1 = std::chrono::high_resolution_clock::now();
+        double flops = 2.0 * B * IN * OUT + B * OUT;
+        double bytes = (B * IN + OUT * IN + OUT + B * OUT) * 4.0;
+        entries.push_back({"linear_batch_fused (64x128)", flops, bytes, std::chrono::duration<double>(t1 - t0).count() / R});
+    }
 
     std::cout << std::left << std::setw(30) << "Kernel"
               << std::right << std::setw(12) << "AI (FLOP/B)"

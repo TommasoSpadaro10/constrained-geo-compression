@@ -153,6 +153,70 @@ std::vector<float> Layer::forward(std::span<const float> inputs) const {
     return outputs;
 }
 
+void Layer::forward_batch_into(
+    std::span<const float> inputs,
+    std::span<float> outputs,
+    size_t batch) const
+{
+    if (inputs.size() != batch * in_features_ || outputs.size() != batch * out_features_) {
+        throw std::invalid_argument("Layer::forward_batch_into: input/output size mismatch.");
+    }
+    if (batch == 0 || out_features_ == 0) {
+        return;
+    }
+    if (in_features_ > 0 && inputs.data() == outputs.data()) {
+        throw std::invalid_argument("Layer::forward_batch_into: inputs and outputs spans must not alias.");
+    }
+    if (packed_dirty_) {
+        sync_packed_weights();
+    }
+
+    NNActivationKind fused_act = NN_ACT_NONE;
+    float alpha = 0.01f;
+    if (act_ == Activation::ReLU) {
+        fused_act = NN_ACT_RELU;
+    } else if (act_ == Activation::LeakyReLU) {
+        fused_act = NN_ACT_LEAKY_RELU;
+        alpha = neurons_.empty() ? 0.01f : neurons_[0].alpha();
+    }
+
+    linear_batch_forward_fused_avx2(
+        inputs.data(),
+        flat_weights_.data(),
+        flat_biases_.data(),
+        outputs.data(),
+        batch,
+        in_features_,
+        out_features_,
+        fused_act,
+        alpha);
+
+    if (fused_act != NN_ACT_NONE || act_ == Activation::Linear) {
+        return;
+    }
+
+    const size_t total = batch * out_features_;
+    switch (act_) {
+        case Activation::Sigmoid:
+            sigmoid_array_kernel(outputs.data(), outputs.data(), total);
+            break;
+        case Activation::Tanh:
+            tanh_array_kernel(outputs.data(), outputs.data(), total);
+            break;
+        case Activation::GELU:
+            gelu_array_kernel(outputs.data(), outputs.data(), total);
+            break;
+        case Activation::Softmax:
+            for (size_t b = 0; b < batch; ++b) {
+                float* row = outputs.data() + b * out_features_;
+                softmax_array_kernel(row, row, out_features_);
+            }
+            break;
+        default:
+            break;
+    }
+}
+
 void Layer::initialize_weights(unsigned int seed) {
     std::mt19937 rng(seed);
     for (auto& n : neurons_) {
@@ -321,6 +385,73 @@ void NeuralNetwork::predict_into(
         ? buf_a.subspan(0, layers_[last_idx].input_features())
         : buf_b.subspan(0, layers_[last_idx].input_features());
     layers_[last_idx].forward_into(last_src, outputs);
+}
+
+void NeuralNetwork::predict_batch_into(
+    std::span<const float> inputs,
+    std::span<float> outputs,
+    size_t batch,
+    MemoryArena& arena) const
+{
+    if (batch == 0) {
+        return;
+    }
+    if (layers_.empty()) {
+        if (outputs.size() != inputs.size()) {
+            throw std::invalid_argument("NeuralNetwork::predict_batch_into: dimension mismatch on empty network.");
+        }
+        if (!inputs.empty() && inputs.data() != outputs.data()) {
+            std::memcpy(outputs.data(), inputs.data(), inputs.size() * sizeof(float));
+        }
+        return;
+    }
+
+    if (inputs.size() != batch * layers_.front().input_features() ||
+        outputs.size() != batch * layers_.back().output_features()) {
+        throw std::invalid_argument("NeuralNetwork::predict_batch_into: input/output dimension mismatch.");
+    }
+
+    if (layers_.size() == 1) {
+        if (inputs.data() != outputs.data()) {
+            layers_[0].forward_batch_into(inputs, outputs, batch);
+            return;
+        }
+        ArenaScope scope(arena);
+        auto tmp_in = arena.allocate_span<float>(inputs.size(), 64);
+        if (!inputs.empty()) {
+            std::memcpy(tmp_in.data(), inputs.data(), inputs.size() * sizeof(float));
+        }
+        layers_[0].forward_batch_into(tmp_in, outputs, batch);
+        return;
+    }
+
+    ArenaScope scope(arena);
+    size_t max_width = 0;
+    for (const auto& layer : layers_) {
+        max_width = std::max(max_width, std::max(layer.input_features(), layer.output_features()));
+    }
+
+    auto buf_a = arena.allocate_span<float>(batch * max_width, 64);
+    auto buf_b = arena.allocate_span<float>(batch * max_width, 64);
+
+    layers_[0].forward_batch_into(inputs, buf_a.subspan(0, batch * layers_[0].output_features()), batch);
+
+    const size_t num_layers = layers_.size();
+    for (size_t idx = 1; idx + 1 < num_layers; ++idx) {
+        auto src = ((idx & 1u) == 1u)
+            ? buf_a.subspan(0, batch * layers_[idx].input_features())
+            : buf_b.subspan(0, batch * layers_[idx].input_features());
+        auto dst = ((idx & 1u) == 1u)
+            ? buf_b.subspan(0, batch * layers_[idx].output_features())
+            : buf_a.subspan(0, batch * layers_[idx].output_features());
+        layers_[idx].forward_batch_into(src, dst, batch);
+    }
+
+    const size_t last_idx = num_layers - 1;
+    auto last_src = ((last_idx & 1u) == 1u)
+        ? buf_a.subspan(0, batch * layers_[last_idx].input_features())
+        : buf_b.subspan(0, batch * layers_[last_idx].input_features());
+    layers_[last_idx].forward_batch_into(last_src, outputs, batch);
 }
 
 std::vector<float> NeuralNetwork::predict(std::span<const float> inputs) const {

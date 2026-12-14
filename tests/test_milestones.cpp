@@ -2276,6 +2276,104 @@ static void test_audit_regressions_and_invariants() {
     std::cout << "[PASS] Audit Regressions - Dual SIMD Parity, Arena Alignment, CGLS/FBP/ADMM Invariants, 2D Hilbert & CNNW v4\n";
 }
 
+static void test_batched_gemm_and_fused_conv() {
+    nn::MemoryArena arena(4 * 1024 * 1024, 64);
+    const size_t used_before = arena.used();
+    std::mt19937 rng(1337);
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+
+    // 1. Batched GEMM + Fused Epilogue parity across edge shapes & activations
+    struct GemmCase { size_t B, IN, OUT; NNActivationKind act; float alpha; };
+    const GemmCase cases[] = {
+        {7,  5,  7,  NN_ACT_NONE,       0.0f},   // IN < 8, non-multiple B and OUT
+        {13, 12, 88, NN_ACT_LEAKY_RELU, 0.01f},  // Wine-like shape
+        {32, 64, 64, NN_ACT_RELU,       0.0f},   // Vectorized + ReLU fused
+        {64, 128, 128, NN_ACT_LEAKY_RELU, 0.1f}, // Triggers OpenMP multi-threading
+    };
+    for (const auto& c : cases) {
+        std::vector<float> x(c.B * c.IN), w(c.OUT * c.IN), b(c.OUT);
+        std::vector<float> y_ref(c.B * c.OUT, 0.0f), y_opt(c.B * c.OUT, 0.0f);
+        for (float& v : x) v = dist(rng);
+        for (float& v : w) v = dist(rng);
+        for (float& v : b) v = dist(rng);
+
+        linear_batch_forward_fused_scalar(x.data(), w.data(), b.data(), y_ref.data(), c.B, c.IN, c.OUT, c.act, c.alpha);
+        linear_batch_forward_fused_avx2(x.data(), w.data(), b.data(), y_opt.data(), c.B, c.IN, c.OUT, c.act, c.alpha);
+
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < y_ref.size(); ++i) {
+            max_diff = std::max(max_diff, std::abs(y_ref[i] - y_opt[i]));
+        }
+        check_true(max_diff < 1e-4f, "linear_batch_forward_fused_avx2 matches scalar reference");
+    }
+
+    // 2. NeuralNetwork::predict_batch_into parity with predict_into & 0 B Arena leak
+    {
+        nn::NeuralNetwork net;
+        net.add_layer(12, 32, nn::Activation::LeakyReLU, 0.02f);
+        net.add_layer(32, 16, nn::Activation::ReLU);
+        net.add_layer(16, 6,  nn::Activation::Softmax);
+
+        constexpr size_t B = 19;
+        std::vector<float> x_batch(B * 12);
+        for (float& v : x_batch) v = dist(rng);
+
+        std::vector<float> y_batch(B * 6, 0.0f);
+        net.predict_batch_into(x_batch, y_batch, B, arena);
+
+        std::vector<float> y_single(6, 0.0f);
+        float max_diff = 0.0f;
+        for (size_t b = 0; b < B; ++b) {
+            net.predict_into(std::span<const float>(x_batch.data() + b * 12, 12), y_single, arena);
+            for (size_t c = 0; c < 6; ++c) {
+                max_diff = std::max(max_diff, std::abs(y_batch[b * 6 + c] - y_single[c]));
+            }
+        }
+        check_true(max_diff < 1e-5f, "NeuralNetwork::predict_batch_into matches predict_into");
+    }
+
+    // 3. Fused ReLU Conv1D & Conv2D (3x3 specialized + 5x5 general + OpenMP) parity
+    {
+        constexpr size_t IC = 8, OC = 12, H = 32, W = 32;
+        std::vector<float> x(IC * H * W), w3(OC * IC * 9), b(OC);
+        std::vector<float> y_ref(OC * H * W), y_opt(OC * H * W);
+        for (float& v : x) v = dist(rng);
+        for (float& v : w3) v = dist(rng);
+        for (float& v : b) v = dist(rng);
+
+        conv2d_forward_scalar(x.data(), w3.data(), b.data(), y_ref.data(), IC, OC, 3, 3, H, W);
+        relu_epilogue_scalar(y_ref.data(), y_ref.size());
+        conv2d_forward_fused_relu_avx2(x.data(), w3.data(), b.data(), y_opt.data(), IC, OC, 3, 3, H, W);
+
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < y_ref.size(); ++i) {
+            max_diff = std::max(max_diff, std::abs(y_ref[i] - y_opt[i]));
+        }
+        check_true(max_diff < 1e-4f, "conv2d_forward_fused_relu_avx2 (3x3 OpenMP) matches scalar+ReLU");
+    }
+    {
+        constexpr size_t IC = 4, OC = 8, K = 3, L = 256;
+        std::vector<float> x(IC * L), w(OC * IC * K), b(OC);
+        std::vector<float> y_ref(OC * L), y_opt(OC * L);
+        for (float& v : x) v = dist(rng);
+        for (float& v : w) v = dist(rng);
+        for (float& v : b) v = dist(rng);
+
+        conv1d_forward_scalar(x.data(), w.data(), b.data(), y_ref.data(), IC, OC, K, L);
+        relu_epilogue_scalar(y_ref.data(), y_ref.size());
+        conv1d_forward_fused_relu_avx2(x.data(), w.data(), b.data(), y_opt.data(), IC, OC, K, L);
+
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < y_ref.size(); ++i) {
+            max_diff = std::max(max_diff, std::abs(y_ref[i] - y_opt[i]));
+        }
+        check_true(max_diff < 1e-4f, "conv1d_forward_fused_relu_avx2 matches scalar+ReLU");
+    }
+
+    check_true(arena.used() == used_before, "Batched GEMM & Fused Conv zero MemoryArena leak");
+    std::cout << "[PASS] High-ROI HPC Kernels - Batched GEMM+Fused Epilogue, 3x3 Unrolled/OpenMP Conv2D & Fused ReLU\n";
+}
+
 int main() {
     std::cout << "====================================================================\n";
     std::cout << "  HYPERURANION SCIENTIFIC & NEURAL ENGINE - QA VERIFICATION SUITE   \n";
@@ -2303,6 +2401,7 @@ int main() {
     test_snodo3_admm_unrolled();
     test_snodo5_2d_cnn_and_fbp();
     test_audit_regressions_and_invariants();
+    test_batched_gemm_and_fused_conv();
     std::cout << "====================================================================\n";
     std::cout << "  TUTTI I TEST INVARIANTI E BENCHMARK SUPERATI CON SUCCESSO!        \n";
     std::cout << "====================================================================\n";

@@ -32,6 +32,9 @@ endif()
 
 include_directories(include)
 
+# Optional OpenMP multi-threading for Compute-Bound Conv1D/Conv2D & Batched GEMM kernels
+find_package(OpenMP)
+
 # Compile C11 kernels once as PIC object files and reuse in STATIC + SHARED targets
 add_library(nn_kernels_obj OBJECT
     src/activation_kernels.c
@@ -41,14 +44,23 @@ add_library(nn_kernels_obj OBJECT
     src/neural_inference_kernels.c
 )
 set_target_properties(nn_kernels_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(OpenMP_C_FOUND)
+    target_link_libraries(nn_kernels_obj PRIVATE OpenMP::OpenMP_C)
+endif()
 
 # C Math, Space-Filling & Implicit Operator Kernels (STATIC)
 add_library(nn_kernels STATIC $<TARGET_OBJECTS:nn_kernels_obj>)
 target_link_libraries(nn_kernels PUBLIC m)
+if(OpenMP_C_FOUND)
+    target_link_libraries(nn_kernels PUBLIC OpenMP::OpenMP_C)
+endif()
 
 # Shared library for Python ctypes / PyTorch autograd bridge (SHARED)
 add_library(nn_kernels_shared SHARED $<TARGET_OBJECTS:nn_kernels_obj>)
 target_link_libraries(nn_kernels_shared PUBLIC m)
+if(OpenMP_C_FOUND)
+    target_link_libraries(nn_kernels_shared PUBLIC OpenMP::OpenMP_C)
+endif()
 
 # C++ Neuron, Constrained Solver & Scientific Engine
 add_library(nn_engine STATIC
@@ -56,6 +68,9 @@ add_library(nn_engine STATIC
     src/constrained_solver.cpp
 )
 target_link_libraries(nn_engine PUBLIC nn_kernels)
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(nn_engine PUBLIC OpenMP::OpenMP_CXX)
+endif()
 
 # Main Executable
 add_executable(neural_network src/main.cpp)

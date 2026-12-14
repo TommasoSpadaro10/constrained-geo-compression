@@ -104,17 +104,35 @@ int run_model_benchmark(const std::string& name, const std::string& weights_rel,
     double us_per_sample = total_us / static_cast<double>(PASSES * N);
     double samples_per_sec = 1e6 / us_per_sample;
 
+    /* Batched GEMM + Fused Epilogue (batch = N = 306, zero-alloc MemoryArena) */
+    std::vector<float> batch_probs(N * C, 0.0f);
+    net.predict_batch_into(ds.features, batch_probs, N, arena);
+    float batch_vs_pt_diff = 0.0f;
+    for (size_t i = 0; i < N * C; ++i) {
+        batch_vs_pt_diff = std::max(batch_vs_pt_diff, std::abs(batch_probs[i] - ds.ref_probs[i]));
+    }
+    auto tb0 = std::chrono::high_resolution_clock::now();
+    for (int p = 0; p < PASSES; ++p) {
+        net.predict_batch_into(ds.features, batch_probs, N, arena);
+    }
+    auto tb1 = std::chrono::high_resolution_clock::now();
+    double batch_us_per_sample = std::chrono::duration<double, std::micro>(tb1 - tb0).count() / static_cast<double>(PASSES * N);
+    double batch_samples_per_sec = 1e6 / batch_us_per_sample;
+
     std::cout << "\n[" << name << " | N=" << N << " test wines | 12->88->10->10 BatchNorm-Folded AVX2]\n";
     std::cout << "  PyTorch Parity (max |p_cpp - p_pt|): " << std::scientific << std::setprecision(2) << max_prob_diff
-              << " | Argmax Match: " << pytorch_match << "/" << N << "\n";
+              << " (batched: " << batch_vs_pt_diff << ") | Argmax Match: " << pytorch_match << "/" << N << "\n";
     std::cout << std::fixed << std::setprecision(2);
     std::cout << "  Exact Class Accuracy (0..9)        : " << (100.0 * exact_correct / N) << "%\n";
     std::cout << "  Binary Quality Accuracy (>=5, 0-idx): " << (100.0 * (tp + tn) / N)
               << "% (TP=" << tp << " TN=" << tn << " FP=" << fp << " FN=" << fn << ")\n";
-    std::cout << "  Inference Latency (Zero-Alloc)     : " << std::setprecision(3) << us_per_sample
+    std::cout << "  Latency Single-Sample (Zero-Alloc) : " << std::setprecision(3) << us_per_sample
               << " us/sample (" << std::setprecision(0) << samples_per_sec << " samples/s)\n";
+    std::cout << "  Latency Batched GEMM+Fused (B=" << N << ") : " << std::setprecision(3) << batch_us_per_sample
+              << " us/sample (" << std::setprecision(0) << batch_samples_per_sec << " samples/s | "
+              << std::setprecision(2) << (us_per_sample / batch_us_per_sample) << "x speedup)\n";
 
-    if (max_prob_diff > 1e-4f || pytorch_match != N) {
+    if (max_prob_diff > 1e-4f || batch_vs_pt_diff > 1e-4f || pytorch_match != N) {
         std::cerr << "[FAIL] C++ inference diverged from PyTorch reference!\n";
         return 1;
     }
@@ -131,18 +149,22 @@ void run_ensemble_bayesian(nn::MemoryArena& arena) {
     const size_t C = ds.num_classes;
     constexpr float BAYES_TAU = 0.4410f; // Record 87.91% calibrated Soft NCL Blend threshold
 
-    std::vector<float> p1(C), p2(C);
+    std::vector<float> p1(N * C), p2(N * C);
     size_t tp = 0, tn = 0, fp = 0, fn = 0;
 
+    constexpr int PASSES = 500;
     auto t0 = std::chrono::high_resolution_clock::now();
-    for (size_t i = 0; i < N; ++i) {
-        std::span<const float> x(ds.features.data() + i * F, F);
-        net1.predict_into(x, p1, arena);
-        net2.predict_into(x, p2, arena);
+    for (int pass = 0; pass < PASSES; ++pass) {
+        net1.predict_batch_into(ds.features, p1, N, arena);
+        net2.predict_batch_into(ds.features, p2, N, arena);
+    }
+    auto t1 = std::chrono::high_resolution_clock::now();
+    double us_per_sample = std::chrono::duration<double, std::micro>(t1 - t0).count() / static_cast<double>(PASSES * N);
 
+    for (size_t i = 0; i < N; ++i) {
         float p_good = 0.0f;
         for (size_t c = 5; c < C; ++c) {
-            p_good += 0.5f * (p1[c] + p2[c]);
+            p_good += 0.5f * (p1[i * C + c] + p2[i * C + c]);
         }
         bool pg = (p_good >= BAYES_TAU);
         bool yg = (ds.labels[i] >= 5);
@@ -151,14 +173,14 @@ void run_ensemble_bayesian(nn::MemoryArena& arena) {
         else if (pg && !yg) ++fp;
         else ++fn;
     }
-    auto t1 = std::chrono::high_resolution_clock::now();
-    double us_per_sample = std::chrono::duration<double, std::micro>(t1 - t0).count() / static_cast<double>(N);
 
-    std::cout << "\n[NCL Ensemble Net1 + Net2 | Calibrated Soft Blend tau=" << BAYES_TAU << "]\n";
+    std::cout << "\n[NCL Ensemble Net1 + Net2 | Calibrated Soft Blend tau="
+              << std::fixed << std::setprecision(4) << BAYES_TAU << "]\n";
     std::cout << std::fixed << std::setprecision(2);
     std::cout << "  Binary Quality Accuracy (>=5, 0-idx): " << (100.0 * (tp + tn) / N)
               << "% (TP=" << tp << " TN=" << tn << " FP=" << fp << " FN=" << fn << ")\n";
-    std::cout << "  Dual-Model Latency (Zero-Alloc)    : " << std::setprecision(3) << us_per_sample << " us/sample\n";
+    std::cout << "  Dual-Model Batched Latency         : " << std::setprecision(3) << us_per_sample
+              << " us/sample (" << std::setprecision(0) << (1e6 / us_per_sample) << " samples/s)\n";
 }
 
 /* End-to-End evaluation of constrained-geo-compression on real Wine sensor batches:

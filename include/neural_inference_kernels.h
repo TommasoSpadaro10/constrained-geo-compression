@@ -17,16 +17,26 @@
 extern "C" {
 #endif
 
+typedef enum NNActivationKind {
+    NN_ACT_NONE       = 0,
+    NN_ACT_RELU       = 1,
+    NN_ACT_LEAKY_RELU = 2
+} NNActivationKind;
+
 /* Scalar Reference Kernels */
 void linear_forward_scalar(const float* input, const float* weights, const float* bias, float* output, size_t in_features, size_t out_features);
+void linear_batch_forward_fused_scalar(const float* input, const float* weights, const float* bias, float* output, size_t batch, size_t in_features, size_t out_features, NNActivationKind act, float alpha);
 void conv1d_forward_scalar(const float* input, const float* weights, const float* bias, float* output, size_t in_channels, size_t out_channels, size_t kernel_size, size_t length);
 void conv2d_forward_scalar(const float* input, const float* weights, const float* bias, float* output, size_t in_channels, size_t out_channels, size_t kernel_height, size_t kernel_width, size_t height, size_t width);
 void relu_epilogue_scalar(float* data, size_t length);
 
-/* Hardware-Optimized AVX2 + FMA Kernels (with automatic Scalar fallback) */
+/* Hardware-Optimized AVX2 + FMA (+ OpenMP) Kernels (with automatic Scalar fallback) */
 void linear_forward_avx2(const float* input, const float* weights, const float* bias, float* output, size_t in_features, size_t out_features);
+void linear_batch_forward_fused_avx2(const float* input, const float* weights, const float* bias, float* output, size_t batch, size_t in_features, size_t out_features, NNActivationKind act, float alpha);
 void conv1d_forward_avx2(const float* input, const float* weights, const float* bias, float* output, size_t in_channels, size_t out_channels, size_t kernel_size, size_t length);
+void conv1d_forward_fused_relu_avx2(const float* input, const float* weights, const float* bias, float* output, size_t in_channels, size_t out_channels, size_t kernel_size, size_t length);
 void conv2d_forward_avx2(const float* input, const float* weights, const float* bias, float* output, size_t in_channels, size_t out_channels, size_t kernel_height, size_t kernel_width, size_t height, size_t width);
+void conv2d_forward_fused_relu_avx2(const float* input, const float* weights, const float* bias, float* output, size_t in_channels, size_t out_channels, size_t kernel_height, size_t kernel_width, size_t height, size_t width);
 void relu_epilogue_avx2(float* data, size_t length);
 
 #ifdef __cplusplus

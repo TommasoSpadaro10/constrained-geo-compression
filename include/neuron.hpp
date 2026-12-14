@@ -51,6 +51,7 @@ public:
 
     std::vector<float> forward(std::span<const float> inputs) const;
     void forward_into(std::span<const float> inputs, std::span<float> outputs) const;
+    void forward_batch_into(std::span<const float> inputs, std::span<float> outputs, size_t batch) const;
 
     [[nodiscard]] size_t input_features() const noexcept { return in_features_; }
     [[nodiscard]] size_t output_features() const noexcept { return out_features_; }
@@ -90,6 +91,7 @@ public:
     static NeuralNetwork load_nnbw(const std::string& filepath);
     std::vector<float> predict(std::span<const float> inputs) const;
     void predict_into(std::span<const float> inputs, std::span<float> outputs, MemoryArena& arena) const;
+    void predict_batch_into(std::span<const float> inputs, std::span<float> outputs, size_t batch, MemoryArena& arena) const;
 
     void print_summary() const;
     [[nodiscard]] const std::vector<Layer>& layers() const noexcept { return layers_; }

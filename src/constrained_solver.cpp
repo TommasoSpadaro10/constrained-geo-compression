@@ -278,12 +278,10 @@ void ConstrainedSolver::eval_block(
             img_h = side;
             img_w = side;
         }
-        conv2d_forward_avx2(net_in, blk.w1.data(), blk.b1.data(), hidden_buf, IC, H, K, K, img_h, img_w);
-        relu_epilogue_avx2(hidden_buf, H * n);
+        conv2d_forward_fused_relu_avx2(net_in, blk.w1.data(), blk.b1.data(), hidden_buf, IC, H, K, K, img_h, img_w);
         conv2d_forward_avx2(hidden_buf, blk.w2.data(), blk.b2.data(), delta_out, H, 1, K, K, img_h, img_w);
     } else {
-        conv1d_forward_avx2(net_in, blk.w1.data(), blk.b1.data(), hidden_buf, IC, H, K, n);
-        relu_epilogue_avx2(hidden_buf, H * n);
+        conv1d_forward_fused_relu_avx2(net_in, blk.w1.data(), blk.b1.data(), hidden_buf, IC, H, K, n);
         conv1d_forward_avx2(hidden_buf, blk.w2.data(), blk.b2.data(), delta_out, H, 1, K, n);
     }
 }
