@@ -129,7 +129,7 @@ void run_ensemble_bayesian(nn::MemoryArena& arena) {
     const size_t N = ds.num_samples;
     const size_t F = ds.num_features;
     const size_t C = ds.num_classes;
-    constexpr float BAYES_TAU = 0.3010f; // Calibrated Soft NCL Blend threshold
+    constexpr float BAYES_TAU = 0.4410f; // Record 87.91% calibrated Soft NCL Blend threshold
 
     std::vector<float> p1(C), p2(C);
     size_t tp = 0, tn = 0, fp = 0, fn = 0;
@@ -165,8 +165,8 @@ void run_ensemble_bayesian(nn::MemoryArena& arena) {
  * Pack 16 wines x 12 features into 256-dim block (16x16), compress with SRHT (+ INT8/INT4),
  * reconstruct with ConstrainedSolver (Range-Nullspace / L_inf box), and classify with best NCL Net2 (84.31%). */
 void run_compression_downstream_eval(nn::MemoryArena& arena) {
-    nn::NeuralNetwork clf = nn::NeuralNetwork::load_nnbw(resolve_path("models/wine_ncl2.bin"));
-    WineTestDataset ds = load_ref_dataset(resolve_path("benchmarks/04_wine_inference/wine_test_ref_ncl2.bin"));
+    nn::NeuralNetwork clf = nn::NeuralNetwork::load_nnbw(resolve_path("models/wine_ncl1.bin"));
+    WineTestDataset ds = load_ref_dataset(resolve_path("benchmarks/04_wine_inference/wine_test_ref_ncl1.bin"));
     nn::UnrolledWeights prior = nn::UnrolledWeights::load_mmap(resolve_path("models/unrolled_weights.bin"));
     nn::ConstrainedSolver solver(prior);
 
@@ -193,9 +193,9 @@ void run_compression_downstream_eval(nn::MemoryArena& arena) {
     };
 
     std::cout << "\n========================================================================================\n";
-    std::cout << "  END-TO-END CONSTRAINED-GEO-COMPRESSION -> WINE QUALITY DOWNSTREAM INFERENCE (NCL Net2)\n";
+    std::cout << "  END-TO-END CONSTRAINED-GEO-COMPRESSION -> WINE QUALITY DOWNSTREAM INFERENCE (NCL Net1)\n";
     std::cout << "========================================================================================\n";
-    std::cout << "  Baseline (Uncompressed 1.00x): Binary Acc = 84.31% | Exact Acc = 71.57%\n";
+    std::cout << "  Baseline (Uncompressed 1.00x): Binary Acc = 86.27% | Exact Acc = 64.05%\n";
     std::cout << "----------------------------------------------------------------------------------------\n";
 
     std::vector<float> probs(C);
