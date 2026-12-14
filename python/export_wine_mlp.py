@@ -89,6 +89,7 @@ def main():
     models_to_export = [
         ('best_ModelC.pth', 'wine_best_ModelC.bin', 'wine_test_ref_ModelC.bin'),
         ('best_ModelD.pth', 'wine_best_ModelD.bin', 'wine_test_ref_ModelD.bin'),
+        ('wine_quality_model_0.1.0.pth', 'wine_model_0_1_0.bin', 'wine_test_ref_0_1_0.bin'),
     ]
 
     for pth_name, bin_name, ref_name in models_to_export:
