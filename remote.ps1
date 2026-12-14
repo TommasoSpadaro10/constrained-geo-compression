@@ -11,12 +11,14 @@
     .\remote.ps1 demo    # Sync -> remote build -> run adaptive pipeline demo
     .\remote.ps1 train   # Sync -> remote PyTorch C-AVX2 training -> fetch models/*.bin
     .\remote.ps1 pull    # Pull latest committed changes from server/main
+    .\remote.ps1 publish # Sync -> Build -> CTest -> Commit -> Push GitHub -> Align server
 #>
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("sync", "build", "test", "bench", "demo", "train", "pull", "status")]
+    [ValidateSet("sync", "build", "test", "bench", "demo", "train", "pull", "status", "publish")]
     [string]$Action = "test",
 
+    [string]$Message = "",
     [string]$RemoteHost = "hyperuranion-dev",
     [string]$RemoteDir  = "/data/projects/neural_network"
 )
@@ -46,7 +48,7 @@ function Invoke-SyncToServer {
 
 function Invoke-RemoteBash([string]$Script) {
     $clean = $Script -replace "`r", ""
-    $clean | ssh -o BatchMode=yes $RemoteHost "tr -d '\r' | bash -se"
+    $clean | ssh -o BatchMode=yes -o ConnectTimeout=8 $RemoteHost "tr -d '\r' | bash -se"
     if ($LASTEXITCODE -ne 0) { throw "Remote command failed with exit code $LASTEXITCODE" }
 }
 
@@ -130,10 +132,56 @@ python3 python/train_unrolled.py
     "status" {
         Push-Location $RepoRoot
         try {
-            Write-Host "=== Local Workspace ($RepoRoot) ===" -ForegroundColor Yellow
+            git fetch -q origin
+            $localHead  = (git rev-parse --short HEAD).Trim()
+            $originHead = (git rev-parse --short origin/main).Trim()
+            Write-Host "=== Local Workspace ($RepoRoot) [$localHead] ===" -ForegroundColor Yellow
             git status -sb
+            Write-Host "=== GitHub (origin/main) [$originHead] ===" -ForegroundColor Yellow
             Write-Host "`n=== Remote Server (${RemoteHost}:${RemoteDir}) ===" -ForegroundColor Yellow
-            Invoke-RemoteBash "cd $RemoteDir && git status -sb && ls -ld build 2>/dev/null || true"
+            Invoke-RemoteBash "cd $RemoteDir && git log -1 --oneline && git status -sb && ls -ld build 2>/dev/null || true"
+        } finally {
+            Pop-Location
+        }
+    }
+    "publish" {
+        Invoke-SyncToServer
+        Write-Host "[remote] Running build & CTest gate before commit/push ..." -ForegroundColor Cyan
+        Invoke-RemoteBash @"
+cd $RemoteDir
+cmake -B build
+cmake --build build -j2
+ctest --test-dir build --output-on-failure
+"@
+        Push-Location $RepoRoot
+        try {
+            $dirty = git status --porcelain
+            if ($dirty) {
+                $commitMsg = if ([string]::IsNullOrWhiteSpace($Message)) {
+                    "chore: sync and verified update ($(Get-Date -Format 'yyyy-MM-dd HH:mm'))"
+                } else {
+                    $Message
+                }
+                git add -A
+                git commit -m $commitMsg
+                if ($LASTEXITCODE -ne 0) { throw "git commit failed" }
+            } else {
+                Write-Host "[local] Working tree clean; pushing existing commits." -ForegroundColor Gray
+            }
+
+            Write-Host "[git] Pushing main -> origin (GitHub) ..." -ForegroundColor Cyan
+            git push origin main
+            if ($LASTEXITCODE -ne 0) { throw "git push origin main failed" }
+
+            Write-Host "[remote] Aligning $RemoteHost -> origin/main ..." -ForegroundColor Cyan
+            Invoke-RemoteBash @"
+cd $RemoteDir
+git fetch -q origin
+git reset -q --hard origin/main
+git log -1 --oneline
+git status -sb
+"@
+            Write-Host "[publish] Local, GitHub (origin/main), and $RemoteHost are aligned." -ForegroundColor Green
         } finally {
             Pop-Location
         }

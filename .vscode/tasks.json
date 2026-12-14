@@ -36,6 +36,13 @@
             "command": "powershell",
             "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/remote.ps1", "train"],
             "problemMatcher": []
+        },
+        {
+            "label": "Remote: Test, Commit, Push & Align Server",
+            "type": "shell",
+            "command": "powershell",
+            "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/remote.ps1", "publish"],
+            "problemMatcher": ["$gcc"]
         }
     ]
 }
