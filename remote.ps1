@@ -169,19 +169,11 @@ ctest --test-dir build --output-on-failure
                 Write-Host "[local] Working tree clean; pushing existing commits." -ForegroundColor Gray
             }
 
-            Write-Host "[git] Pushing main -> origin (GitHub) ..." -ForegroundColor Cyan
+            Write-Host "[git] Pushing main -> GitHub + hyperuranion-dev (auto sync & build) ..." -ForegroundColor Cyan
             git push origin main
             if ($LASTEXITCODE -ne 0) { throw "git push origin main failed" }
 
-            Write-Host "[remote] Aligning $RemoteHost -> origin/main ..." -ForegroundColor Cyan
-            Invoke-RemoteBash @"
-cd $RemoteDir
-git fetch -q origin
-git reset -q --hard origin/main
-git log -1 --oneline
-git status -sb
-"@
-            Write-Host "[publish] Local, GitHub (origin/main), and $RemoteHost are aligned." -ForegroundColor Green
+            Write-Host "[publish] Local, GitHub (origin/main), and $RemoteHost are aligned & built." -ForegroundColor Green
         } finally {
             Pop-Location
         }
