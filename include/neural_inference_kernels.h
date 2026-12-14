@@ -23,6 +23,19 @@ typedef enum NNActivationKind {
     NN_ACT_LEAKY_RELU = 2
 } NNActivationKind;
 
+/* Runtime-tunable hardware schedule parameters (calibrated by python/autotune_hardware.py) */
+typedef struct NNHwConfig {
+    int    omp_threads_gemm;     /* <= 0 means OpenMP runtime default */
+    int    omp_threads_conv1d;   /* <= 0 means OpenMP runtime default */
+    int    omp_threads_conv2d;   /* <= 0 means OpenMP runtime default */
+    size_t omp_min_work_gemm;    /* min MACs (B*IN*OUT) to enable OpenMP in linear_batch_forward_fused_avx2 */
+    size_t omp_min_work_conv1d;  /* min MACs to enable OpenMP in conv1d_forward_avx2 */
+    size_t omp_min_work_conv2d;  /* min MACs to enable OpenMP in conv2d_forward_avx2 */
+} NNHwConfig;
+
+void nn_set_hw_config(const NNHwConfig* cfg);
+void nn_get_hw_config(NNHwConfig* cfg);
+
 /* Scalar Reference Kernels */
 void linear_forward_scalar(const float* input, const float* weights, const float* bias, float* output, size_t in_features, size_t out_features);
 void linear_batch_forward_fused_scalar(const float* input, const float* weights, const float* bias, float* output, size_t batch, size_t in_features, size_t out_features, NNActivationKind act, float alpha);

@@ -1,0 +1,24 @@
+{
+  "host": "hyperuranion",
+  "logical_cpus": 8,
+  "omp_threads_gemm": 8,
+  "omp_threads_conv1d": 4,
+  "omp_threads_conv2d": 8,
+  "omp_min_work_gemm": 262144,
+  "omp_min_work_conv1d": 524288,
+  "omp_min_work_conv2d": 1048576,
+  "benchmarks_gflops": {
+    "gemm_geomean": {
+      "default": 66.37,
+      "tuned": 113.17
+    },
+    "conv1d_16x16": {
+      "default": 137.15,
+      "tuned": 175.93
+    },
+    "conv2d_12x12": {
+      "default": 166.49,
+      "tuned": 175.6
+    }
+  }
+}

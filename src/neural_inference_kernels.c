@@ -6,6 +6,25 @@
 #include <omp.h>
 #endif
 
+static NNHwConfig g_hw_cfg = {
+    0,       /* omp_threads_gemm (0 = OpenMP default) */
+    0,       /* omp_threads_conv1d */
+    0,       /* omp_threads_conv2d */
+    262144u, /* omp_min_work_gemm */
+    262144u, /* omp_min_work_conv1d */
+    262144u  /* omp_min_work_conv2d */
+};
+
+void nn_set_hw_config(const NNHwConfig* cfg) {
+    if (!cfg) return;
+    g_hw_cfg = *cfg;
+}
+
+void nn_get_hw_config(NNHwConfig* cfg) {
+    if (!cfg) return;
+    *cfg = g_hw_cfg;
+}
+
 static inline float apply_fused_act_scalar(float v, NNActivationKind act, float alpha) {
     if (act == NN_ACT_RELU) return (v > 0.0f) ? v : 0.0f;
     if (act == NN_ACT_LEAKY_RELU) return (v > 0.0f) ? v : (alpha * v);
@@ -169,6 +188,14 @@ static inline float hsum256_ps(__m256 v) {
     sums = _mm_add_ss(sums, shuf);
     return _mm_cvtss_f32(sums);
 }
+
+/* 4-way parallel horizontal sum: reduces 4 __m256 vectors into [sum(v0), sum(v1), sum(v2), sum(v3)] in 4 instructions */
+static inline __m128 hsum4_256_ps(__m256 v0, __m256 v1, __m256 v2, __m256 v3) {
+    __m256 h01 = _mm256_hadd_ps(v0, v1);
+    __m256 h23 = _mm256_hadd_ps(v2, v3);
+    __m256 s   = _mm256_hadd_ps(h01, h23);
+    return _mm_add_ps(_mm256_castps256_ps128(s), _mm256_extractf128_ps(s, 1));
+}
 #endif
 
 void linear_forward_avx2(
@@ -230,8 +257,14 @@ void linear_batch_forward_fused_avx2(
 
     const size_t b_blocks = batch / 4;
     const size_t total_macs = batch * in_features * out_features;
+#ifdef _OPENMP
+    const int nt = (g_hw_cfg.omp_threads_gemm > 0) ? g_hw_cfg.omp_threads_gemm : omp_get_max_threads();
+#else
+    const int nt = 1;
+    (void)nt;
+#endif
 
-    #pragma omp parallel for schedule(static) if(b_blocks >= 4 && total_macs >= 524288)
+    #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1 && b_blocks >= 4 && total_macs >= g_hw_cfg.omp_min_work_gemm)
     for (size_t b_blk = 0; b_blk < b_blocks; ++b_blk) {
         const size_t b = b_blk * 4;
         const float* restrict x0 = input + (b + 0) * in_features;
@@ -276,10 +309,12 @@ void linear_batch_forward_fused_avx2(
                 a31 = _mm256_fmadd_ps(vw1, vx3, a31);
             }
 
-            float s00 = hsum256_ps(a00), s01 = hsum256_ps(a01);
-            float s10 = hsum256_ps(a10), s11 = hsum256_ps(a11);
-            float s20 = hsum256_ps(a20), s21 = hsum256_ps(a21);
-            float s30 = hsum256_ps(a30), s31 = hsum256_ps(a31);
+            float c0[4], c1[4];
+            _mm_storeu_ps(c0, hsum4_256_ps(a00, a10, a20, a30));
+            _mm_storeu_ps(c1, hsum4_256_ps(a01, a11, a21, a31));
+
+            float s00 = c0[0], s10 = c0[1], s20 = c0[2], s30 = c0[3];
+            float s01 = c1[0], s11 = c1[1], s21 = c1[2], s31 = c1[3];
 
             for (; k < in_features; ++k) {
                 const float fw0 = w0[k], fw1 = w1[k];
@@ -317,8 +352,9 @@ void linear_batch_forward_fused_avx2(
                 a3 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(x3 + k), a3);
             }
 
-            float s0 = hsum256_ps(a0), s1 = hsum256_ps(a1);
-            float s2 = hsum256_ps(a2), s3 = hsum256_ps(a3);
+            float c0[4];
+            _mm_storeu_ps(c0, hsum4_256_ps(a0, a1, a2, a3));
+            float s0 = c0[0], s1 = c0[1], s2 = c0[2], s3 = c0[3];
             for (; k < in_features; ++k) {
                 const float fw = w0[k];
                 s0 += fw * x0[k]; s1 += fw * x1[k];
@@ -405,8 +441,14 @@ static void conv1d_forward_impl_avx2(
     const size_t oc_blocks  = out_channels / 4;
     const size_t total_work = out_channels * in_channels * kernel_size * length;
     const __m256 vzero      = _mm256_setzero_ps();
+#ifdef _OPENMP
+    const int nt = (g_hw_cfg.omp_threads_conv1d > 0) ? g_hw_cfg.omp_threads_conv1d : omp_get_max_threads();
+#else
+    const int nt = 1;
+    (void)nt;
+#endif
 
-    #pragma omp parallel for schedule(static) if(oc_blocks >= 2 && total_work >= 262144)
+    #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1 && oc_blocks >= 2 && total_work >= g_hw_cfg.omp_min_work_conv1d)
     for (size_t oc_b = 0; oc_b < oc_blocks; ++oc_b) {
         const size_t oc = oc_b * 4;
         float* restrict out0 = output + (oc + 0) * length;
@@ -755,8 +797,14 @@ static void conv2d_forward_impl_avx2(
     const size_t total_work = out_channels * in_channels * k_plane * plane;
     const int is_3x3        = (kernel_height == 3 && kernel_width == 3);
     const __m256 vzero      = _mm256_setzero_ps();
+#ifdef _OPENMP
+    const int nt = (g_hw_cfg.omp_threads_conv2d > 0) ? g_hw_cfg.omp_threads_conv2d : omp_get_max_threads();
+#else
+    const int nt = 1;
+    (void)nt;
+#endif
 
-    #pragma omp parallel for collapse(2) schedule(static) if(total_work >= 262144 && (oc_blocks * height) >= 8)
+    #pragma omp parallel for collapse(2) schedule(static) num_threads(nt) if(nt > 1 && total_work >= g_hw_cfg.omp_min_work_conv2d && (oc_blocks * height) >= 8)
     for (size_t oc_b = 0; oc_b < oc_blocks; ++oc_b) {
         for (ptrdiff_t y = 0; y < h_s; ++y) {
             const size_t oc = oc_b * 4;
@@ -1043,7 +1091,7 @@ static void conv2d_forward_impl_avx2(
         const float b_val = bias ? bias[oc] : 0.0f;
         const __m256 vb = _mm256_set1_ps(b_val);
 
-        #pragma omp parallel for schedule(static) if(total_work >= 262144 && height >= 16)
+        #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1 && total_work >= g_hw_cfg.omp_min_work_conv2d && height >= 16)
         for (ptrdiff_t y = 0; y < h_s; ++y) {
             float* restrict out_row = out_ch + (size_t)y * width;
             const size_t kh_start = (y < pad_h) ? (size_t)(pad_h - y) : 0u;
