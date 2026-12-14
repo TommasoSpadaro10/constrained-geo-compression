@@ -8,6 +8,9 @@
 #include <string>
 #include <vector>
 
+#include "adaptive_pipeline.hpp"
+#include "constrained_solver.hpp"
+#include "implicit_operators.hpp"
 #include "memory_arena.hpp"
 #include "neuron.hpp"
 
@@ -126,7 +129,7 @@ void run_ensemble_bayesian(nn::MemoryArena& arena) {
     const size_t N = ds.num_samples;
     const size_t F = ds.num_features;
     const size_t C = ds.num_classes;
-    constexpr float BAYES_TAU = 0.3810f; // p* = 12.0 / (12.0 + 19.5)
+    constexpr float BAYES_TAU = 0.3810f;
 
     std::vector<float> pC(C), pD(C);
     size_t tp = 0, tn = 0, fp = 0, fn = 0;
@@ -158,6 +161,121 @@ void run_ensemble_bayesian(nn::MemoryArena& arena) {
     std::cout << "  Dual-Model Latency (Zero-Alloc)    : " << std::setprecision(3) << us_per_sample << " us/sample\n";
 }
 
+/* End-to-End evaluation of constrained-geo-compression on real Wine sensor batches:
+ * Pack 16 wines x 12 features into 256-dim block (16x16), compress with SRHT (+ INT8/INT4),
+ * reconstruct with ConstrainedSolver (Range-Nullspace / L_inf box), and classify with best model (0.1.0). */
+void run_compression_downstream_eval(nn::MemoryArena& arena) {
+    nn::NeuralNetwork clf = nn::NeuralNetwork::load_nnbw(resolve_path("models/wine_model_0_1_0.bin"));
+    WineTestDataset ds = load_ref_dataset(resolve_path("benchmarks/04_wine_inference/wine_test_ref_0_1_0.bin"));
+    nn::UnrolledWeights prior = nn::UnrolledWeights::load_mmap(resolve_path("models/unrolled_weights.bin"));
+    nn::ConstrainedSolver solver(prior);
+
+    const size_t N = ds.num_samples;
+    const size_t F = ds.num_features; // 12
+    const size_t C = ds.num_classes;  // 10
+    constexpr size_t BLOCK_WINES = 16;
+    constexpr size_t STRIDE_F    = 16; // padded 12 -> 16
+    constexpr size_t BLK_N       = BLOCK_WINES * STRIDE_F; // 256
+    constexpr uint64_t SEED      = 0xCAFEBABE12345678ULL;
+
+    struct EvalCfg {
+        const char* label;
+        size_t m;
+        uint8_t quant_flag; // 0, QUANT_INT8, QUANT_INT4
+        double total_ratio;
+    };
+    const EvalCfg configs[] = {
+        {"SRHT 1.33x (FP32, M=192)",         192, 0,              256.0 / 192.0},
+        {"SRHT 2.00x (FP32, M=128)",         128, 0,              2.0},
+        {"SRHT 2.00x + INT8 (8.0x bytes)",   128, nn::QUANT_INT8, 8.0},
+        {"SRHT 2.00x + INT4 L_inf (16.0x)",  128, nn::QUANT_INT4, 16.0},
+        {"SRHT 4.00x (FP32, M=64)",           64, 0,              4.0},
+    };
+
+    std::cout << "\n========================================================================================\n";
+    std::cout << "  END-TO-END CONSTRAINED-GEO-COMPRESSION -> WINE QUALITY DOWNSTREAM INFERENCE (wine_0.1.0)\n";
+    std::cout << "========================================================================================\n";
+    std::cout << "  Baseline (Uncompressed 1.00x): Binary Acc = 79.48% | Exact Acc = 67.75%\n";
+    std::cout << "----------------------------------------------------------------------------------------\n";
+
+    std::vector<float> probs(C);
+    for (const auto& ec : configs) {
+        nn::ArenaScope scope(arena);
+        nn::SRHTOperator srht(BLK_N, ec.m, SEED, true);
+        auto block_in  = arena.allocate_span<float>(BLK_N, 64);
+        auto y_meas    = arena.allocate_span<float>(ec.m, 64);
+        auto block_rec = arena.allocate_span<float>(BLK_N, 64);
+
+        size_t bin_ok = 0, exact_ok = 0;
+        double feat_mse = 0.0;
+        size_t feat_cnt = 0;
+
+        auto t0 = std::chrono::high_resolution_clock::now();
+        for (size_t base = 0; base < N; base += BLOCK_WINES) {
+            std::fill(block_in.begin(), block_in.end(), 0.0f);
+            const size_t count = std::min(BLOCK_WINES, N - base);
+            for (size_t w = 0; w < count; ++w) {
+                std::memcpy(block_in.data() + w * STRIDE_F, ds.features.data() + (base + w) * F, F * sizeof(float));
+            }
+
+            nn::ConstrainedSolver::Config scfg{};
+            if (ec.quant_flag == 0) {
+                srht.forward(block_in, y_meas, arena);
+                solver.solve_static(srht, y_meas, block_rec, arena, scfg);
+            } else {
+                CompressedPacketHeader hdr{};
+                hdr.magic = nn::HYPR_MAGIC;
+                hdr.version = nn::HYPR_VERSION;
+                hdr.flags = nn::OPERATOR_CS_HADAMARD | ec.quant_flag;
+                hdr.original_size = BLK_N;
+                hdr.compressed_measurements = static_cast<uint32_t>(ec.m);
+                hdr.rademacher_seed = static_cast<uint32_t>(SEED & 0xFFFFFFFFULL);
+
+                std::vector<uint8_t> payload;
+                nn::AdaptiveCompressionEncoder::encode(block_in, hdr, payload, arena);
+
+                float scale = 1.0f, hw = 0.0f;
+                std::memcpy(&scale, &hdr.quant_scale, sizeof(float));
+                std::memcpy(&hw, &hdr.tolerance_half_width, sizeof(float));
+
+                if (ec.quant_flag == nn::QUANT_INT8) {
+                    const int8_t* qp = reinterpret_cast<const int8_t*>(payload.data());
+                    nn::dequantize_from_int8(std::span<const int8_t>(qp, ec.m), y_meas, scale, 0.0f);
+                } else {
+                    nn::dequantize_from_int4(payload, y_meas, scale);
+                    scfg.measurement_tolerance = hw;
+                }
+                nn::SRHTOperator srht_q(BLK_N, ec.m, hdr.rademacher_seed, true);
+                solver.solve_static(srht_q, y_meas, block_rec, arena, scfg);
+            }
+
+            for (size_t w = 0; w < count; ++w) {
+                const float* orig_w = ds.features.data() + (base + w) * F;
+                const float* rec_w  = block_rec.data() + w * STRIDE_F;
+                for (size_t j = 0; j < F; ++j) {
+                    double d = rec_w[j] - orig_w[j];
+                    feat_mse += d * d;
+                }
+                feat_cnt += F;
+
+                clf.predict_into(std::span<const float>(rec_w, F), probs, arena);
+                int32_t pred = static_cast<int32_t>(std::max_element(probs.begin(), probs.end()) - probs.begin());
+                if (pred == ds.labels[base + w]) ++exact_ok;
+                if ((pred >= 5) == (ds.labels[base + w] >= 5)) ++bin_ok;
+            }
+        }
+        auto t1 = std::chrono::high_resolution_clock::now();
+        double us_per_wine = std::chrono::duration<double, std::micro>(t1 - t0).count() / static_cast<double>(N);
+        double rmse = std::sqrt(feat_mse / static_cast<double>(feat_cnt));
+
+        std::cout << "  " << std::left << std::setw(34) << ec.label
+                  << " | Feat RMSE: " << std::fixed << std::setprecision(3) << rmse
+                  << " | Bin Acc: " << std::setprecision(2) << (100.0 * bin_ok / N) << "%"
+                  << " | Exact: " << (100.0 * exact_ok / N) << "%"
+                  << " | " << std::setprecision(1) << us_per_wine << " us/wine\n";
+    }
+}
+
 } // namespace
 
 int main() {
@@ -165,7 +283,7 @@ int main() {
     std::cout << "  REAL-WORLD MLP INFERENCE BENCHMARK: WINE QUALITY CLASSIFIER (PyTorch -> C11/C++20 AVX2)\n";
     std::cout << "========================================================================================\n";
 
-    nn::MemoryArena arena(1024 * 1024, 64);
+    nn::MemoryArena arena(2 * 1024 * 1024, 64);
 
     if (run_model_benchmark("Wine best_ModelC", "models/wine_best_ModelC.bin", "benchmarks/04_wine_inference/wine_test_ref_ModelC.bin", arena) != 0) {
         return 1;
@@ -177,6 +295,7 @@ int main() {
         return 1;
     }
     run_ensemble_bayesian(arena);
+    run_compression_downstream_eval(arena);
 
     if (arena.used() != 0) {
         std::cerr << "[FAIL] MemoryArena leak detected: " << arena.used() << " B\n";
