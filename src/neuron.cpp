@@ -2,7 +2,9 @@
 #include "neural_inference_kernels.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 
@@ -163,13 +165,99 @@ void Layer::initialize_weights(unsigned int seed) {
     sync_packed_weights();
 }
 
-void NeuralNetwork::add_layer(size_t in_features, size_t out_features, Activation act) {
+void Layer::set_packed_weights(std::span<const float> weights, std::span<const float> biases) {
+    if (weights.size() != out_features_ * in_features_ || biases.size() != out_features_) {
+        throw std::invalid_argument("Layer::set_packed_weights: dimension mismatch.");
+    }
+    if (!weights.empty()) {
+        std::memcpy(flat_weights_.data(), weights.data(), weights.size() * sizeof(float));
+    }
+    if (!biases.empty()) {
+        std::memcpy(flat_biases_.data(), biases.data(), biases.size() * sizeof(float));
+    }
+    for (size_t i = 0; i < out_features_; ++i) {
+        if (in_features_ > 0) {
+            std::vector<float> row(weights.begin() + i * in_features_, weights.begin() + (i + 1) * in_features_);
+            neurons_[i].set_weights(std::move(row));
+        }
+        neurons_[i].set_bias(biases[i]);
+    }
+    packed_dirty_ = false;
+}
+
+void NeuralNetwork::add_layer(size_t in_features, size_t out_features, Activation act, float alpha) {
     if (!layers_.empty() && layers_.back().output_features() != in_features) {
         throw std::invalid_argument("Incompatible layer dimensions: previous output != current input.");
     }
     Layer layer(in_features, out_features, act);
+    if (act == Activation::LeakyReLU) {
+        for (auto& n : layer.neurons()) {
+            n = Neuron(in_features, act, alpha);
+        }
+    }
     layer.initialize_weights(static_cast<unsigned int>(layers_.size() + 100));
     layers_.push_back(std::move(layer));
+}
+
+void NeuralNetwork::add_layer_with_weights(
+    size_t in_features,
+    size_t out_features,
+    Activation act,
+    float alpha,
+    std::span<const float> weights,
+    std::span<const float> biases)
+{
+    if (!layers_.empty() && layers_.back().output_features() != in_features) {
+        throw std::invalid_argument("Incompatible layer dimensions: previous output != current input.");
+    }
+    Layer layer(in_features, out_features, act);
+    if (act == Activation::LeakyReLU) {
+        for (auto& n : layer.neurons()) {
+            n = Neuron(in_features, act, alpha);
+        }
+    }
+    layer.set_packed_weights(weights, biases);
+    layers_.push_back(std::move(layer));
+}
+
+NeuralNetwork NeuralNetwork::load_nnbw(const std::string& filepath) {
+    std::ifstream in(filepath, std::ios::binary);
+    if (!in) {
+        throw std::runtime_error("NeuralNetwork::load_nnbw: cannot open " + filepath);
+    }
+    uint32_t hdr[4]{};
+    in.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    if (!in || hdr[0] != 0x4E4E4257u) { // "NNBW" little-endian
+        throw std::runtime_error("NeuralNetwork::load_nnbw: invalid magic header (expected NNBW).");
+    }
+    const uint32_t num_layers = hdr[2];
+    NeuralNetwork net;
+    for (uint32_t l = 0; l < num_layers; ++l) {
+        uint32_t rec[7]{};
+        in.read(reinterpret_cast<char*>(rec), sizeof(rec));
+        if (!in || rec[0] != 0u) {
+            throw std::runtime_error("NeuralNetwork::load_nnbw: unsupported layer record type.");
+        }
+        const uint32_t in_f  = rec[1];
+        const uint32_t out_f = rec[2];
+        const Activation act = static_cast<Activation>(rec[3]);
+        float alpha = 0.01f;
+        std::memcpy(&alpha, &rec[4], sizeof(float));
+        const uint32_t w_bytes = rec[5];
+        const uint32_t b_bytes = rec[6];
+        if (w_bytes != in_f * out_f * sizeof(float) || b_bytes != out_f * sizeof(float)) {
+            throw std::runtime_error("NeuralNetwork::load_nnbw: layer byte size mismatch.");
+        }
+        std::vector<float> w(in_f * out_f);
+        std::vector<float> b(out_f);
+        in.read(reinterpret_cast<char*>(w.data()), w_bytes);
+        in.read(reinterpret_cast<char*>(b.data()), b_bytes);
+        if (!in) {
+            throw std::runtime_error("NeuralNetwork::load_nnbw: truncated layer weights.");
+        }
+        net.add_layer_with_weights(in_f, out_f, act, alpha, w, b);
+    }
+    return net;
 }
 
 void NeuralNetwork::predict_into(

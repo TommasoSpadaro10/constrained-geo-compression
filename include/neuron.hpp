@@ -62,6 +62,7 @@ public:
     }
 
     void initialize_weights(unsigned int seed = 42);
+    void set_packed_weights(std::span<const float> weights, std::span<const float> biases);
     void sync_packed_weights() const;
 
 private:
@@ -78,7 +79,15 @@ class NeuralNetwork {
 public:
     NeuralNetwork() = default;
 
-    void add_layer(size_t in_features, size_t out_features, Activation act = Activation::ReLU);
+    void add_layer(size_t in_features, size_t out_features, Activation act = Activation::ReLU, float alpha = 0.01f);
+    void add_layer_with_weights(
+        size_t in_features,
+        size_t out_features,
+        Activation act,
+        float alpha,
+        std::span<const float> weights,
+        std::span<const float> biases);
+    static NeuralNetwork load_nnbw(const std::string& filepath);
     std::vector<float> predict(std::span<const float> inputs) const;
     void predict_into(std::span<const float> inputs, std::span<float> outputs, MemoryArena& arena) const;
 

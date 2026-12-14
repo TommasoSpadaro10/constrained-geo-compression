@@ -79,3 +79,7 @@ add_test(NAME BenchmarkDroneSwarmMapping COMMAND bench_drone_swarm)
 add_executable(bench_roofline benchmarks/03_roofline_profiler/bench_roofline.cpp)
 target_link_libraries(bench_roofline PRIVATE nn_engine)
 add_test(NAME BenchmarkRooflineProfiler COMMAND bench_roofline)
+
+add_executable(bench_wine_inference benchmarks/04_wine_inference/bench_wine_inference.cpp)
+target_link_libraries(bench_wine_inference PRIVATE nn_engine)
+add_test(NAME BenchmarkWineInference COMMAND bench_wine_inference)
