@@ -81,7 +81,7 @@ int run_model_benchmark(const std::string& name, const std::string& weights_rel,
 
         if (pred_cpp == pred_pt) ++pytorch_match;
         if (pred_cpp == ds.labels[i]) ++exact_correct;
-        if ((pred_cpp >= 6) == (ds.labels[i] >= 6)) ++binary_correct;
+        if ((pred_cpp >= 5) == (ds.labels[i] >= 5)) ++binary_correct;
     }
 
     // 2. Throughput Benchmark (1000 full-dataset passes)
@@ -103,7 +103,7 @@ int run_model_benchmark(const std::string& name, const std::string& weights_rel,
               << " | Argmax Match: " << pytorch_match << "/" << N << "\n";
     std::cout << std::fixed << std::setprecision(2);
     std::cout << "  Exact Class Accuracy (0..9)        : " << (100.0 * exact_correct / N) << "%\n";
-    std::cout << "  Binary Quality Accuracy (>=6)      : " << (100.0 * binary_correct / N) << "%\n";
+    std::cout << "  Binary Quality Accuracy (>=5, 0-idx): " << (100.0 * binary_correct / N) << "%\n";
     std::cout << "  Inference Latency (Zero-Alloc)     : " << std::setprecision(3) << us_per_sample
               << " us/sample (" << std::setprecision(0) << samples_per_sec << " samples/s)\n";
 

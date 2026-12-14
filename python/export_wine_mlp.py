@@ -124,8 +124,8 @@ def main():
 
         preds = np.argmax(probs, axis=1)
         exact_acc = np.mean(preds == y_np) * 100.0
-        bin_acc = np.mean((preds >= 6) == (y_np >= 6)) * 100.0
-        print(f"Exported {bin_name} & {ref_name} | N={X_np.shape[0]} | PyTorch Exact Acc={exact_acc:.2f}% | Binary (>=6) Acc={bin_acc:.2f}%")
+        bin_acc = np.mean((preds >= 5) == (y_np >= 5)) * 100.0
+        print(f"Exported {bin_name} & {ref_name} | N={X_np.shape[0]} | PyTorch Exact Acc={exact_acc:.2f}% | Binary (>=5, QUALITY_THRESHOLD=5) Acc={bin_acc:.2f}%")
 
 
 if __name__ == '__main__':
