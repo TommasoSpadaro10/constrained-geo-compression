@@ -1,4 +1,8 @@
 #include "neural_inference_kernels.h"
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #ifdef __AVX2__
 #include <immintrin.h>
 #endif
@@ -15,6 +19,8 @@ static NNHwConfig g_hw_cfg = {
     262144u  /* omp_min_work_conv2d */
 };
 
+static char g_hw_profile_path[512] = "";
+
 void nn_set_hw_config(const NNHwConfig* cfg) {
     if (!cfg) return;
     g_hw_cfg = *cfg;
@@ -24,6 +30,110 @@ void nn_get_hw_config(NNHwConfig* cfg) {
     if (!cfg) return;
     *cfg = g_hw_cfg;
 }
+
+const char* nn_get_loaded_hw_profile_path(void) {
+    return g_hw_profile_path;
+}
+
+static int parse_json_ll_field(const char* json, const char* quoted_key, long long* out_val) {
+    const char* pos = strstr(json, quoted_key);
+    if (!pos) return -1;
+    pos += strlen(quoted_key);
+    while (*pos == ' ' || *pos == '\t' || *pos == '\r' || *pos == '\n') ++pos;
+    if (*pos != ':') return -1;
+    ++pos;
+    while (*pos == ' ' || *pos == '\t' || *pos == '\r' || *pos == '\n') ++pos;
+    if (*pos != '-' && !isdigit((unsigned char)*pos)) return -1;
+
+    char* endptr = NULL;
+    long long v = strtoll(pos, &endptr, 10);
+    if (endptr == pos) return -1;
+    /* Ensure token terminates at JSON delimiter/whitespace (reject floats like 12.34 or trailing junk) */
+    if (*endptr != ',' && *endptr != '}' && *endptr != ' ' && *endptr != '\t' &&
+        *endptr != '\r' && *endptr != '\n' && *endptr != '\0') {
+        return -1;
+    }
+    *out_val = v;
+    return 0;
+}
+
+int nn_load_hw_config_json(const char* filepath) {
+    if (!filepath || filepath[0] == '\0') return -1;
+    FILE* f = fopen(filepath, "rb");
+    if (!f) return -1;
+
+    char buf[4096];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    int hit_eof = (n < sizeof(buf) - 1) || (fgetc(f) == EOF);
+    fclose(f);
+    if (n == 0 || !hit_eof) return -1;
+    buf[n] = '\0';
+
+    long long t_gemm = 0, t_c1d = 0, t_c2d = 0;
+    long long mw_gemm = 0, mw_c1d = 0, mw_c2d = 0;
+
+    if (parse_json_ll_field(buf, "\"omp_threads_gemm\"", &t_gemm) != 0) return -1;
+    if (parse_json_ll_field(buf, "\"omp_threads_conv1d\"", &t_c1d) != 0) return -1;
+    if (parse_json_ll_field(buf, "\"omp_threads_conv2d\"", &t_c2d) != 0) return -1;
+    if (parse_json_ll_field(buf, "\"omp_min_work_gemm\"", &mw_gemm) != 0) return -1;
+    if (parse_json_ll_field(buf, "\"omp_min_work_conv1d\"", &mw_c1d) != 0) return -1;
+    if (parse_json_ll_field(buf, "\"omp_min_work_conv2d\"", &mw_c2d) != 0) return -1;
+
+    if (t_gemm < 0 || t_gemm > 256 || t_c1d < 0 || t_c1d > 256 || t_c2d < 0 || t_c2d > 256) {
+        return -1;
+    }
+    const long long max_work = (long long)(1ULL << 40);
+    if (mw_gemm < 0 || mw_gemm > max_work ||
+        mw_c1d  < 0 || mw_c1d  > max_work ||
+        mw_c2d  < 0 || mw_c2d  > max_work) {
+        return -1;
+    }
+
+    NNHwConfig next_cfg;
+    next_cfg.omp_threads_gemm    = (int)t_gemm;
+    next_cfg.omp_threads_conv1d  = (int)t_c1d;
+    next_cfg.omp_threads_conv2d  = (int)t_c2d;
+    next_cfg.omp_min_work_gemm   = (size_t)mw_gemm;
+    next_cfg.omp_min_work_conv1d = (size_t)mw_c1d;
+    next_cfg.omp_min_work_conv2d = (size_t)mw_c2d;
+
+    g_hw_cfg = next_cfg;
+    snprintf(g_hw_profile_path, sizeof(g_hw_profile_path), "%s", filepath);
+    return 0;
+}
+
+int nn_autoload_hw_config(void) {
+    const char* env_path = getenv("NN_HW_PROFILE");
+    if (env_path && env_path[0] != '\0') {
+        return nn_load_hw_config_json(env_path);
+    }
+
+    const char* candidates[] = {
+        "models/hw_profile.json",
+        "../models/hw_profile.json",
+        "../../models/hw_profile.json",
+#ifdef NN_DEFAULT_HW_PROFILE_PATH
+        NN_DEFAULT_HW_PROFILE_PATH,
+#endif
+        NULL
+    };
+
+    for (size_t i = 0; candidates[i] != NULL; ++i) {
+        if (nn_load_hw_config_json(candidates[i]) == 0) {
+            return 0;
+        }
+    }
+    return -1;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((constructor))
+static void nn_init_hw_config_autoload(void) {
+    const char* disable = getenv("NN_DISABLE_HW_AUTOLOAD");
+    if (disable && disable[0] == '1') return;
+    (void)nn_autoload_hw_config();
+}
+#endif
 
 static inline float apply_fused_act_scalar(float v, NNActivationKind act, float alpha) {
     if (act == NN_ACT_RELU) return (v > 0.0f) ? v : 0.0f;

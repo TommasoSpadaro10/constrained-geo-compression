@@ -12,6 +12,7 @@
 #include "constrained_solver.hpp"
 #include "implicit_operators.hpp"
 #include "memory_arena.hpp"
+#include "neural_inference_kernels.h"
 #include "neuron.hpp"
 
 namespace {
@@ -304,6 +305,14 @@ int main() {
     std::cout << "========================================================================================\n";
     std::cout << "  REAL-WORLD MLP INFERENCE BENCHMARK: WINE QUALITY CLASSIFIER (PyTorch -> C11/C++20 AVX2)\n";
     std::cout << "========================================================================================\n";
+    {
+        NNHwConfig hw{};
+        nn_get_hw_config(&hw);
+        const char* p = nn_get_loaded_hw_profile_path();
+        std::cout << "  [Active Schedule] " << ((p && p[0]) ? p : "defaults")
+                  << " | GEMM(" << hw.omp_threads_gemm << "T, min=" << hw.omp_min_work_gemm << ")"
+                  << " | Conv1D(" << hw.omp_threads_conv1d << "T, min=" << hw.omp_min_work_conv1d << ")\n";
+    }
 
     nn::MemoryArena arena(2 * 1024 * 1024, 64);
 

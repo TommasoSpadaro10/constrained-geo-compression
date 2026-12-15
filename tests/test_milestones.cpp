@@ -1,3 +1,4 @@
+#include <cstdio>
 #include <fstream>
 #include <iostream>
 #include <vector>
@@ -2374,6 +2375,79 @@ static void test_batched_gemm_and_fused_conv() {
     std::cout << "[PASS] High-ROI HPC Kernels - Batched GEMM+Fused Epilogue, 3x3 Unrolled/OpenMP Conv2D & Fused ReLU\n";
 }
 
+static void test_hw_profile_json_loader() {
+    /* 1. Verify startup constructor autoloaded models/hw_profile.json */
+    NNHwConfig initial_cfg{};
+    nn_get_hw_config(&initial_cfg);
+    const char* loaded_path = nn_get_loaded_hw_profile_path();
+    check_true(loaded_path != nullptr && loaded_path[0] != '\0',
+               "Startup constructor autoloaded models/hw_profile.json");
+    check_true(initial_cfg.omp_threads_gemm > 0 && initial_cfg.omp_threads_conv1d > 0 && initial_cfg.omp_threads_conv2d > 0,
+               "Autoloaded hw_profile.json sets positive OpenMP thread counts");
+
+    /* 2. Verify custom valid JSON parses all 6 fields accurately */
+    const std::string tmp_valid = "/tmp/cgc_test_hw_valid.json";
+    {
+        std::ofstream out(tmp_valid, std::ios::binary);
+        out << "{\n"
+            << "  \"host\": \"unit-test\",\n"
+            << "  \"omp_threads_gemm\": 6,\n"
+            << "  \"omp_threads_conv1d\": 3,\n"
+            << "  \"omp_threads_conv2d\": 5,\n"
+            << "  \"omp_min_work_gemm\": 131072,\n"
+            << "  \"omp_min_work_conv1d\": 524288,\n"
+            << "  \"omp_min_work_conv2d\": 1048576\n"
+            << "}\n";
+    }
+    check_true(nn_load_hw_config_json(tmp_valid.c_str()) == 0, "Valid custom hw_profile JSON returns 0");
+    NNHwConfig custom_cfg{};
+    nn_get_hw_config(&custom_cfg);
+    check_true(custom_cfg.omp_threads_gemm == 6 &&
+               custom_cfg.omp_threads_conv1d == 3 &&
+               custom_cfg.omp_threads_conv2d == 5 &&
+               custom_cfg.omp_min_work_gemm == 131072u &&
+               custom_cfg.omp_min_work_conv1d == 524288u &&
+               custom_cfg.omp_min_work_conv2d == 1048576u,
+               "All 6 NNHwConfig schedule fields parsed accurately from JSON");
+
+    /* 3. Verify transactional rejection on missing, incomplete, out-of-range, or float JSON */
+    check_true(nn_load_hw_config_json(nullptr) == -1, "Null filepath rejected");
+    check_true(nn_load_hw_config_json("/tmp/cgc_nonexistent_hw_profile_99999.json") == -1, "Missing file rejected");
+
+    const std::string tmp_bad = "/tmp/cgc_test_hw_invalid.json";
+    {
+        std::ofstream out(tmp_bad, std::ios::binary);
+        out << "{ \"omp_threads_gemm\": 999, \"omp_threads_conv1d\": 4, \"omp_threads_conv2d\": 4, "
+            << "\"omp_min_work_gemm\": 1024, \"omp_min_work_conv1d\": 1024, \"omp_min_work_conv2d\": 1024 }\n";
+    }
+    check_true(nn_load_hw_config_json(tmp_bad.c_str()) == -1, "Out-of-range thread count (>256) rejected");
+
+    {
+        std::ofstream out(tmp_bad, std::ios::binary);
+        out << "{ \"omp_threads_gemm\": 4.5, \"omp_threads_conv1d\": 4, \"omp_threads_conv2d\": 4, "
+            << "\"omp_min_work_gemm\": 1024, \"omp_min_work_conv1d\": 1024, \"omp_min_work_conv2d\": 1024 }\n";
+    }
+    check_true(nn_load_hw_config_json(tmp_bad.c_str()) == -1, "Non-integer float token rejected");
+
+    NNHwConfig after_bad{};
+    nn_get_hw_config(&after_bad);
+    check_true(after_bad.omp_threads_gemm == 6 && after_bad.omp_min_work_conv2d == 1048576u,
+               "Transactional safety: failed JSON loads preserve previous NNHwConfig");
+
+    std::remove(tmp_valid.c_str());
+    std::remove(tmp_bad.c_str());
+
+    /* 4. Restore repository calibrated profile */
+    check_true(nn_autoload_hw_config() == 0, "nn_autoload_hw_config restores workspace models/hw_profile.json");
+    NNHwConfig restored{};
+    nn_get_hw_config(&restored);
+    check_true(restored.omp_threads_gemm == initial_cfg.omp_threads_gemm &&
+               restored.omp_min_work_conv1d == initial_cfg.omp_min_work_conv1d,
+               "Restored schedule matches startup calibrated profile");
+
+    std::cout << "[PASS] Hardware Auto-Tuner Runtime Bridge (models/hw_profile.json -> NNHwConfig)\n";
+}
+
 int main() {
     std::cout << "====================================================================\n";
     std::cout << "  HYPERURANION SCIENTIFIC & NEURAL ENGINE - QA VERIFICATION SUITE   \n";
@@ -2402,6 +2476,7 @@ int main() {
     test_snodo5_2d_cnn_and_fbp();
     test_audit_regressions_and_invariants();
     test_batched_gemm_and_fused_conv();
+    test_hw_profile_json_loader();
     std::cout << "====================================================================\n";
     std::cout << "  TUTTI I TEST INVARIANTI E BENCHMARK SUPERATI CON SUCCESSO!        \n";
     std::cout << "====================================================================\n";

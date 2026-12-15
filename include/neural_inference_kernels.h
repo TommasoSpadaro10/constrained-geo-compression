@@ -36,6 +36,20 @@ typedef struct NNHwConfig {
 void nn_set_hw_config(const NNHwConfig* cfg);
 void nn_get_hw_config(NNHwConfig* cfg);
 
+/* Load calibrated NNHwConfig from a JSON file (stack-only, zero heap allocation).
+ * Transactional: updates global schedule only if all 6 schedule fields parse cleanly.
+ * Returns 0 on success, -1 on I/O or validation error. */
+int nn_load_hw_config_json(const char* filepath);
+
+/* Auto-discover and apply models/hw_profile.json (checks NN_HW_PROFILE env var,
+ * relative workspace paths, and CMake build-time NN_DEFAULT_HW_PROFILE_PATH).
+ * Automatically invoked once at library startup unless NN_DISABLE_HW_AUTOLOAD=1.
+ * Returns 0 if a profile was loaded, -1 otherwise. */
+int nn_autoload_hw_config(void);
+
+/* Returns path of the active JSON profile loaded via nn_load_hw_config_json(), or "" if none. */
+const char* nn_get_loaded_hw_profile_path(void);
+
 /* Scalar Reference Kernels */
 void linear_forward_scalar(const float* input, const float* weights, const float* bias, float* output, size_t in_features, size_t out_features);
 void linear_batch_forward_fused_scalar(const float* input, const float* weights, const float* bias, float* output, size_t batch, size_t in_features, size_t out_features, NNActivationKind act, float alpha);

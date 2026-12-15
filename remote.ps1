@@ -86,6 +86,7 @@ cmake --build build -j2
 ./build/bench_tomography
 ./build/bench_drone_swarm
 ./build/bench_roofline
+./build/bench_wine_inference
 "@
     }
     "demo" {

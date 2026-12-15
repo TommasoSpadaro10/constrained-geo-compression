@@ -44,6 +44,7 @@ add_library(nn_kernels_obj OBJECT
     src/neural_inference_kernels.c
 )
 set_target_properties(nn_kernels_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_definitions(nn_kernels_obj PRIVATE NN_DEFAULT_HW_PROFILE_PATH="${CMAKE_SOURCE_DIR}/models/hw_profile.json")
 if(OpenMP_C_FOUND)
     target_link_libraries(nn_kernels_obj PRIVATE OpenMP::OpenMP_C)
 endif()
