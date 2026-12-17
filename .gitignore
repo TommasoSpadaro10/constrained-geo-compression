@@ -10,3 +10,4 @@ weights/
 .agents/
 
 benchmarks/04_wine_inference/assets/
+datasets/

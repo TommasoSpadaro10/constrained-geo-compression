@@ -87,6 +87,7 @@ cmake --build build -j2
 ./build/bench_drone_swarm
 ./build/bench_roofline
 ./build/bench_wine_inference
+if [ -x ./build/bench_octomap_swarm ]; then ./build/bench_octomap_swarm; fi
 "@
     }
     "demo" {
