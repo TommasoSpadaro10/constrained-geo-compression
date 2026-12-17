@@ -2448,6 +2448,87 @@ static void test_hw_profile_json_loader() {
     std::cout << "[PASS] Hardware Auto-Tuner Runtime Bridge (models/hw_profile.json -> NNHwConfig)\n";
 }
 
+static void test_cnnw_v5_conv3d_and_solver() {
+    std::mt19937 rng(20261217u);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+    /* 1. Odd / tail dimensions (D=5, H=7, W=13, IC=3, OC=5) stressing < 8 tail & remainder OC */
+    {
+        constexpr size_t IC = 3, OC = 5, K = 3, D = 5, H = 7, W = 13;
+        std::vector<float> x(IC * D * H * W), w(OC * IC * K * K * K), b(OC);
+        std::vector<float> y_ref(OC * D * H * W), y_avx(OC * D * H * W);
+        for (float& v : x) v = dist(rng);
+        for (float& v : w) v = dist(rng);
+        for (float& v : b) v = dist(rng);
+
+        conv3d_forward_scalar(x.data(), w.data(), b.data(), y_ref.data(), IC, OC, K, D, H, W);
+        relu_epilogue_scalar(y_ref.data(), y_ref.size());
+        conv3d_forward_fused_relu_avx2(x.data(), w.data(), b.data(), y_avx.data(), IC, OC, K, D, H, W);
+
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < y_ref.size(); ++i) {
+            max_diff = std::max(max_diff, std::abs(y_ref[i] - y_avx[i]));
+        }
+        check_true(max_diff < 1e-4f, "conv3d_forward_fused_relu_avx2 (tail W=13, OC=5) matches scalar+ReLU");
+    }
+
+    /* 2. Specialized W=16 4-OC x 2-YMM zero-spill fast path (16x16x16, IC=2, OC=16) */
+    {
+        constexpr size_t IC = 2, OC = 16, K = 3, D = 16, H = 16, W = 16;
+        std::vector<float> x(IC * D * H * W), w(OC * IC * K * K * K), b(OC);
+        std::vector<float> y_ref(OC * D * H * W), y_avx(OC * D * H * W);
+        for (float& v : x) v = dist(rng);
+        for (float& v : w) v = dist(rng);
+        for (float& v : b) v = dist(rng);
+
+        conv3d_forward_scalar(x.data(), w.data(), b.data(), y_ref.data(), IC, OC, K, D, H, W);
+        conv3d_forward_avx2(x.data(), w.data(), b.data(), y_avx.data(), IC, OC, K, D, H, W);
+
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < y_ref.size(); ++i) {
+            max_diff = std::max(max_diff, std::abs(y_ref[i] - y_avx[i]));
+        }
+        check_true(max_diff < 1e-4f, "conv3d_forward_avx2 (W=16 4-OC fast path) matches scalar");
+    }
+
+    /* 3. End-to-end ConstrainedSolver CNNW v5 + Hilbert3D Unfold/Fold + Range-Nullspace & Zero-Alloc */
+    {
+        nn::MemoryArena arena(16 * 1024 * 1024, 64);
+        const size_t used_before = arena.used();
+        constexpr uint32_t BITS = 4;
+        constexpr size_t N = 4096, M = 1024;
+        nn::SRHTOperator srht(N, M, 0xCAFEBABE12345678ULL, true);
+        nn::UnrolledWeights w5 = nn::UnrolledWeights::make_random(2, 8, 3, 123, 0.05f, 2, 3);
+        check_true(w5.version() == 5u && w5.is_3d() && w5.in_channels() == 2u, "CNNW v5 metadata valid");
+
+        nn::ConstrainedSolver solver(w5);
+        std::vector<float> x_gt(N), y(M), x_hat(N), ax(M);
+        for (float& v : x_gt) v = dist(rng);
+        srht.forward(x_gt, y, arena);
+
+        nn::ConstrainedSolver::Config cfg{};
+        cfg.use_admm = true;
+        cfg.use_box_constraint = true;
+        cfg.box_min = -1.0f;
+        cfg.box_max =  1.0f;
+        cfg.hilbert_bits = BITS;
+        cfg.enforce_final_nullspace = true;
+
+        solver.solve_static(srht, y, x_hat, arena, cfg);
+        srht.forward(x_hat, ax, arena);
+
+        double err2 = 0.0;
+        for (size_t i = 0; i < M; ++i) {
+            double d = static_cast<double>(ax[i]) - static_cast<double>(y[i]);
+            err2 += d * d;
+        }
+        check_true(std::sqrt(err2) < 1e-5, "CNNW v5 Conv3D+Hilbert3D ConstrainedSolver satisfies ||Ax - y||_2 < 1e-5");
+        check_true(arena.used() == used_before, "CNNW v5 ConstrainedSolver zero MemoryArena leak");
+    }
+
+    std::cout << "[PASS] CNNW v5 - 3D Spatial Conv3D (3x3x3 AVX2/OpenMP) + Hilbert3D ADMM Range-Nullspace Solver\n";
+}
+
 int main() {
     std::cout << "====================================================================\n";
     std::cout << "  HYPERURANION SCIENTIFIC & NEURAL ENGINE - QA VERIFICATION SUITE   \n";
@@ -2477,6 +2558,7 @@ int main() {
     test_audit_regressions_and_invariants();
     test_batched_gemm_and_fused_conv();
     test_hw_profile_json_loader();
+    test_cnnw_v5_conv3d_and_solver();
     std::cout << "====================================================================\n";
     std::cout << "  TUTTI I TEST INVARIANTI E BENCHMARK SUPERATI CON SUCCESSO!        \n";
     std::cout << "====================================================================\n";

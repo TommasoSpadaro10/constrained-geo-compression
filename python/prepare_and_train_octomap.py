@@ -33,11 +33,12 @@ import torch
 import torch.nn as nn
 
 from constrained_unrolled_net import (
-    ADMMUnrolledNet,
+    ADMMUnrolledNet3D,
     CSRHTAdjointFn,
     CSRHTForwardFn,
     c_hilbert3d_fold_batch,
     export_weights_to_bin,
+    get_hilbert3d_permutations,
     quantize_int4_ste,
     verify_c_avx2_network_parity,
 )
@@ -300,11 +301,12 @@ def _simulate_incremental_lidar_submaps(submaps_3d: np.ndarray, rng: np.random.G
 def train_octomap_3d_prior(
     train_submaps_3d: np.ndarray,
     models_dir: Path,
-    epochs: int = 45,
-    lr: float = 3e-3,
+    epochs: int = 40,
+    lr: float = 2.5e-3,
     seed: int = 42,
 ) -> Path:
-    """Train scale-normalized ADMMUnrolledNet (CNNW v2) strictly on freiburg1_360 + fr_campus 16^3 submaps."""
+    """Train CNNW v5 (ADMMUnrolledNet3D: 3-layer Conv3D 3x3x3 + Hilbert3D Unfold/Fold)
+    strictly on freiburg1_360 + fr_campus 16^3 submaps with Soft-Dice + Focal + Smooth-L1 sharpening."""
     rng = np.random.default_rng(seed)
     torch.manual_seed(seed)
 
@@ -312,31 +314,42 @@ def train_octomap_3d_prior(
         train_submaps_3d,
         np.flip(train_submaps_3d, axis=3).copy(),
         np.rot90(train_submaps_3d, k=1, axes=(2, 3)).copy(),
-        _simulate_incremental_lidar_submaps(train_submaps_3d, rng, count=420),
+        _simulate_incremental_lidar_submaps(train_submaps_3d, rng, count=520),
     ]
 
     all_3d = np.concatenate(aug_list, axis=0).astype(np.float32)
-    # Normalize every submap by its max-abs scale into [-1, +1] for exact scale-equivariant inference!
     peaks = np.maximum(np.max(np.abs(all_3d), axis=(1, 2, 3), keepdims=True), 1e-3)
     all_3d = (all_3d / peaks).astype(np.float32)
 
-    perm = rng.permutation(len(all_3d))
-    all_3d = all_3d[perm]
+    # Stratify to ensure thin-wall low-occupancy submaps (1.5%..8% walls) are strongly represented
+    occ_rates = np.mean(all_3d >= 0.242, axis=(1, 2, 3))
+    thin_idx = np.where((occ_rates >= 0.012) & (occ_rates <= 0.09))[0]
+    med_idx = np.where(occ_rates > 0.09)[0]
+    rng.shuffle(thin_idx)
+    rng.shuffle(med_idx)
 
-    max_samples = min(1120, len(all_3d))
-    all_3d = all_3d[:max_samples]
+    n_thin = min(850, len(thin_idx))
+    n_med = min(750, len(med_idx))
+    chosen_idx = np.concatenate([thin_idx[:n_thin], med_idx[:n_med]])
+    rng.shuffle(chosen_idx)
+    all_3d = all_3d[chosen_idx]
+    max_samples = len(all_3d)
 
     folded = c_hilbert3d_fold_batch(all_3d.reshape(max_samples, 1, 4096), 4)
-    n_val = max(80, max_samples // 8)
+    n_val = max(128, max_samples // 9)
     train_x = torch.from_numpy(folded[:-n_val])
     val_x = torch.from_numpy(folded[-n_val:])
 
     N = 4096
-    model = ADMMUnrolledNet(num_steps=4, hidden_channels=24, kernel_size=7)
+    DIM = 16
+    h2v_idx, v2h_idx = get_hilbert3d_permutations(4)
+
+    model = ADMMUnrolledNet3D(num_steps=4, hidden_channels=16, kernel_size=3)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=lr * 0.05)
 
-    def reconstruct_admm(x_gt: torch.Tensor, m_meas: int, use_int4: bool) -> torch.Tensor:
+    def reconstruct_admm_3d(x_gt: torch.Tensor, m_meas: int, use_int4: bool) -> Tuple[torch.Tensor, torch.Tensor]:
+        B = x_gt.shape[0]
         y_raw = CSRHTForwardFn.apply(x_gt, m_meas, DEFAULT_SEED_64)
         if use_int4:
             y, tol = quantize_int4_ste(y_raw)
@@ -346,9 +359,16 @@ def train_octomap_3d_prior(
         z = torch.clamp(x_base, -1.0, 1.0)
         u = torch.zeros_like(x_base)
         x = x_base
+        prev_x = x_base
         for blk in model.blocks:
+            prev_x = x
             v = z - u
-            x_nn = v + blk(torch.cat([v, u], dim=1))
+            # Exact Hilbert-1D -> 3D Euclidean unfold matching C++ ConstrainedSolver::eval_block
+            v_3d = v[:, :, h2v_idx].view(B, 1, DIM, DIM, DIM)
+            u_3d = u[:, :, h2v_idx].view(B, 1, DIM, DIM, DIM)
+            delta_3d = blk(torch.cat([v_3d, u_3d], dim=1)).view(B, 1, N)
+            delta_1d = delta_3d[:, :, v2h_idx]
+            x_nn = v + delta_1d
             if tol is not None:
                 zf = CSRHTForwardFn.apply(x_nn, m_meas, DEFAULT_SEED_64)
                 zc = torch.max(torch.min(zf, y + tol), y - tol)
@@ -358,36 +378,60 @@ def train_octomap_3d_prior(
                 x = x_base + x_nn - CSRHTAdjointFn.apply(af, N, DEFAULT_SEED_64)
             z = torch.clamp(x + u, -1.0, 1.0)
             u = u + (x - z)
-        return x
+        return x, prev_x
 
-    def weighted_log_odds_loss(x_pred: torch.Tensor, x_true: torch.Tensor) -> torch.Tensor:
-        # Threshold in normalized [-1, +1] space corresponding to OctoMap 0.85 / 3.511 ~= 0.242
-        occ_thr = 0.242
-        weights = torch.where(x_true >= occ_thr, 4.0, 1.0)
-        sq = weights * ((x_pred - x_true) ** 2)
+    def wall_sharpening_loss(x_pred: torch.Tensor, x_true: torch.Tensor, steepness: float) -> torch.Tensor:
+        occ_thr = 0.2421
         occ_target = (x_true >= occ_thr).float()
-        bce = nn.functional.binary_cross_entropy_with_logits((x_pred - occ_thr) * 6.0, occ_target, pos_weight=torch.tensor(2.5))
-        return sq.mean() + 0.20 * bce
+
+        # 1. Per-submap Differentiable Soft-Dice (directly maximizes F1 even on sparse 2% wall chunks!)
+        probs = torch.sigmoid(steepness * (x_pred - occ_thr))
+        inter = (probs * occ_target).sum(dim=-1)
+        denom = probs.sum(dim=-1) + occ_target.sum(dim=-1)
+        dice_loss = (1.0 - (2.0 * inter + 1e-4) / (denom + 1e-4)).mean()
+
+        # 2. Focal boundary classification loss (sharpens 1-voxel wall-to-air transitions & kills FP halos)
+        logits = 8.0 * (x_pred - occ_thr)
+        bce_raw = nn.functional.binary_cross_entropy_with_logits(logits, occ_target, reduction="none")
+        p_sig = torch.sigmoid(logits)
+        p_t = torch.where(occ_target > 0.5, p_sig, 1.0 - p_sig)
+        alpha_w = torch.where(occ_target > 0.5, 2.0, 1.0)
+        focal_loss = (alpha_w * ((1.0 - p_t) ** 2.0) * bce_raw).mean()
+
+        # 3. Piecewise-sharp Smooth-L1 (Huber) continuous log-odds fidelity (avoids L2 Gaussian blurring!)
+        w_huber = torch.where(occ_target > 0.5, 3.0, 1.0)
+        huber_loss = (w_huber * nn.functional.smooth_l1_loss(x_pred, x_true, beta=0.06, reduction="none")).mean()
+
+        return 0.45 * dice_loss + 0.25 * focal_loss + 0.30 * huber_loss
 
     best_score = -1e9
     best_state = copy.deepcopy(model.state_dict())
     batch_size = 32
 
     print(
-        f"[train] Training scale-equivariant 3D-Hilbert OctoMap ADMM prior on {len(train_x)} submaps "
-        f"(val={len(val_x)}, scenes=[freiburg1_360, fr_campus], epochs={epochs}) ..."
+        f"[train] Training CNNW v5 (3D Spatial Conv3D 3x3x3 + Dice/Focal/Huber Sharpening) on {len(train_x)} submaps "
+        f"(thin_walls={n_thin}, dense={n_med}, val={len(val_x)}, scenes=[freiburg1_360, fr_campus], epochs={epochs}) ..."
     )
     t0 = time.perf_counter()
+    step_counter = 0
     for ep in range(epochs):
         model.train()
+        steep = 10.0 + 8.0 * (ep / max(1, epochs - 1))
         idx_perm = torch.randperm(len(train_x))
         for start in range(0, len(train_x), batch_size):
             idx = idx_perm[start:start + batch_size]
             xb = train_x[idx]
             opt.zero_grad(set_to_none=True)
-            loss_4x = weighted_log_odds_loss(reconstruct_admm(xb, 1024, use_int4=False), xb)
-            loss_mtu = weighted_log_odds_loss(reconstruct_admm(xb, 448, use_int4=True), xb)
-            loss = 0.5 * (loss_4x + loss_mtu)
+            # Alternate regimes across mini-batches: 4x INT4/FP32 (M=1024), 2-MTU (M=960), 1-MTU (M=448)
+            mode = step_counter % 3
+            step_counter += 1
+            if mode == 0:
+                xh, x_prev = reconstruct_admm_3d(xb, 1024, use_int4=False)
+            elif mode == 1:
+                xh, x_prev = reconstruct_admm_3d(xb, 960, use_int4=True)
+            else:
+                xh, x_prev = reconstruct_admm_3d(xb, 448, use_int4=True)
+            loss = wall_sharpening_loss(xh, xb, steep) + 0.15 * wall_sharpening_loss(x_prev, xb, steep)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
@@ -396,9 +440,9 @@ def train_octomap_3d_prior(
         if (ep + 1) % 5 == 0 or ep == epochs - 1:
             model.eval()
             with torch.no_grad():
-                occ_thr = 0.242
-                xh_4x = reconstruct_admm(val_x, 1024, use_int4=False)
-                xh_mtu = reconstruct_admm(val_x, 448, use_int4=True)
+                occ_thr = 0.2421
+                xh_4x, _ = reconstruct_admm_3d(val_x, 1024, use_int4=True)
+                xh_mtu, _ = reconstruct_admm_3d(val_x, 448, use_int4=True)
                 rmse_4x = float(torch.sqrt(torch.mean((xh_4x - val_x) ** 2)).item())
                 tp = float(((xh_4x >= occ_thr) & (val_x >= occ_thr)).sum().item())
                 fp = float(((xh_4x >= occ_thr) & (val_x < occ_thr)).sum().item())
@@ -409,20 +453,20 @@ def train_octomap_3d_prior(
                 fp_m = float(((xh_mtu >= occ_thr) & (val_x < occ_thr)).sum().item())
                 fn_m = float(((xh_mtu < occ_thr) & (val_x >= occ_thr)).sum().item())
                 f1_mtu = (2.0 * tp_m) / max(1.0, 2.0 * tp_m + fp_m + fn_m)
-                score = 0.5 * (f1_4x + f1_mtu) - 0.2 * rmse_4x
+                score = 0.6 * f1_4x + 0.4 * f1_mtu - 0.15 * rmse_4x
                 if score > best_score:
                     best_score = score
                     best_state = copy.deepcopy(model.state_dict())
             print(
-                f"  Epoch {ep+1:2d}/{epochs} | Val 4x NormRMSE={rmse_4x:.3f}, F1={f1_4x:.3f} "
+                f"  Epoch {ep+1:2d}/{epochs} | Val 4x-INT4 NormRMSE={rmse_4x:.3f}, F1={f1_4x:.3f} "
                 f"| Single-MTU(256B INT4) F1={f1_mtu:.3f}"
             )
 
     model.load_state_dict(best_state)
-    out_bin = models_dir / "unrolled_3d_octomap.bin"
+    out_bin = models_dir / "unrolled_3d_octomap_v5.bin"
     export_weights_to_bin(model, str(out_bin))
-    parity = verify_c_avx2_network_parity(model, str(out_bin), 256)
-    print(f"[train] Exported {out_bin} ({out_bin.stat().st_size} B) in {time.perf_counter()-t0:.1f}s | C-AVX2 Parity={parity:.2e}")
+    parity = verify_c_avx2_network_parity(model, str(out_bin), 16)
+    print(f"[train] Exported {out_bin} ({out_bin.stat().st_size} B) in {time.perf_counter()-t0:.1f}s | C-AVX2 Conv3D Parity={parity:.2e}")
     return out_bin
 
 

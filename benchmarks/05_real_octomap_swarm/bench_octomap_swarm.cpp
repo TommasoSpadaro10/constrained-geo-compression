@@ -88,6 +88,8 @@ HeldOutEvalPack load_eval_pack(const std::string& rel) {
 
 nn::UnrolledWeights load_octomap_3d_weights() {
     const char* candidates[] = {
+        "models/unrolled_3d_octomap_v5.bin",
+        "../models/unrolled_3d_octomap_v5.bin",
         "models/unrolled_3d_octomap.bin",
         "../models/unrolled_3d_octomap.bin",
         "models/unrolled_admm_v2.bin",
@@ -98,7 +100,7 @@ nn::UnrolledWeights load_octomap_3d_weights() {
             return nn::UnrolledWeights::load_mmap(p);
         }
     }
-    return nn::UnrolledWeights::make_random(3, 16, 5, 42, 0.05f, 2, 1);
+    return nn::UnrolledWeights::make_random(4, 16, 3, 42, 0.05f, 2, 3);
 }
 
 /* ============================================================================
@@ -444,9 +446,10 @@ void hypr_decode_submap(
     cfg.use_admm = true;
     cfg.admm_rho = 1.0f;
     cfg.use_box_constraint = true;
-    cfg.box_min = box_min * inv_norm;
-    cfg.box_max = box_max * inv_norm;
+    cfg.box_min = -1.0f;
+    cfg.box_max =  1.0f;
     cfg.measurement_tolerance = hw * inv_norm;
+    cfg.hilbert_bits = solver.weights().is_3d() ? SUBMAP_BITS : 0u;
     cfg.enforce_final_nullspace = true;
 
     solver.solve_static(srht, y_norm, rec_1d, arena, cfg);
@@ -1141,7 +1144,7 @@ void run_multidrone_subt_mesh_benchmark(
                             double e2 = 0.0;
                             for (size_t i = 0; i < hypr_m; ++i) e2 += static_cast<double>(y_acc[i]) * y_acc[i];
                             float x_rms = static_cast<float>(std::sqrt(e2 / static_cast<double>(hypr_m)));
-                            float norm_scale = std::max(3.5f, 3.8f * x_rms);
+                            float norm_scale = std::max(LO_OCC, 1.45f * x_rms);
                             float inv_norm = 1.0f / norm_scale;
 
                             auto y_norm = arena.allocate_span<float>(hypr_m, 64);
@@ -1158,6 +1161,7 @@ void run_multidrone_subt_mesh_benchmark(
                             cfg.box_min = -1.0f;
                             cfg.box_max =  1.0f;
                             cfg.measurement_tolerance = eff_tol * inv_norm;
+                            cfg.hilbert_bits = solver.weights().is_3d() ? SUBMAP_BITS : 0u;
                             cfg.enforce_final_nullspace = true;
 
                             solver.solve_static(srht_active, y_norm, rec_1d, arena, cfg);
@@ -1232,7 +1236,8 @@ int main() {
         nn_get_hw_config(&hw);
         const char* p = nn_get_loaded_hw_profile_path();
         std::cout << "  [Neural Prior   ] CNNW v" << weights.version()
-                  << " (3D-Hilbert ADMM, blocks=" << weights.num_blocks()
+                  << " (" << (weights.is_3d() ? "3D-Spatial Conv3D+Hilbert ADMM" : "1D-Hilbert Conv1D ADMM")
+                  << ", blocks=" << weights.num_blocks()
                   << ", hidden=" << weights.hidden_channels()
                   << ", k=" << weights.kernel_size() << " | trained on freiburg1_360 + fr_campus ONLY)\n";
         std::cout << "  [Active Schedule] " << ((p && p[0]) ? p : "defaults")

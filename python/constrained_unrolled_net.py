@@ -96,6 +96,16 @@ def get_c_lib(so_path: Optional[str] = None) -> ctypes.CDLL:
     ]
     lib.conv2d_forward_avx2.restype = None
 
+    lib.conv3d_forward_avx2.argtypes = [
+        c_float_p, c_float_p, c_float_p, c_float_p, c_sz, c_sz, c_sz, c_sz, c_sz, c_sz
+    ]
+    lib.conv3d_forward_avx2.restype = None
+
+    lib.conv3d_forward_fused_relu_avx2.argtypes = [
+        c_float_p, c_float_p, c_float_p, c_float_p, c_sz, c_sz, c_sz, c_sz, c_sz, c_sz
+    ]
+    lib.conv3d_forward_fused_relu_avx2.restype = None
+
     lib.relu_epilogue_avx2.argtypes = [c_float_p, c_sz]
     lib.relu_epilogue_avx2.restype = None
 
@@ -437,6 +447,17 @@ def c_hilbert3d_unfold_batch(seq_1d: np.ndarray, bits: int) -> np.ndarray:
     return out
 
 
+def get_hilbert3d_permutations(bits: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Return exact integer index tensors `(h2v_idx, v2h_idx)` derived from C11 `hilbert3d_*_tiled_avx2`
+    so PyTorch unfolds `x_3d = x_1d[:, :, h2v_idx]` and folds `x_1d = x_3d[:, :, v2h_idx]` natively in autograd."""
+    dim = 1 << bits
+    n = dim * dim * dim
+    ramp = np.arange(n, dtype=np.float32).reshape(1, 1, n)
+    h2v = np.rint(c_hilbert3d_unfold_batch(ramp, bits).reshape(-1)).astype(np.int64)
+    v2h = np.rint(c_hilbert3d_fold_batch(ramp, bits).reshape(-1)).astype(np.int64)
+    return torch.from_numpy(h2v), torch.from_numpy(v2h)
+
+
 # =============================================================================
 # 3. STE QUANTIZERS MATCHING `include/adaptive_pipeline.hpp` BIT-FOR-BIT
 # =============================================================================
@@ -645,6 +666,39 @@ class ConstrainedUnrolledNet2D(nn.Module):
         return self.null_space_proj(x, y, A, A_dagger)
 
 
+class ADMMUnrolledNet3D(nn.Module):
+    """CNNW v5: 3-Layer 3D Euclidean Spatial Primal-Dual ADMM Unrolled Network `[v_3d, u_3d]`.
+    Each unrolled block sees all 26 true 3D neighbors across two nonlinear 3x3x3 feature stages
+    before synthesizing the residual update (`7x7x7` receptive field per ADMM step)."""
+
+    def __init__(
+        self,
+        num_steps: int = 5,
+        hidden_channels: int = 16,
+        kernel_size: int = 3,
+        box_min: float = -1.0,
+        box_max: float = 1.0,
+    ):
+        super().__init__()
+        self.num_steps = num_steps
+        self.in_channels = 2
+        self.hidden_channels = hidden_channels
+        self.kernel_size = kernel_size
+        self.box_min = box_min
+        self.box_max = box_max
+        pad = kernel_size // 2
+
+        self.blocks = nn.ModuleList()
+        for _ in range(num_steps):
+            c1 = nn.Conv3d(2, hidden_channels, kernel_size, padding=pad)
+            c2 = nn.Conv3d(hidden_channels, hidden_channels, kernel_size, padding=pad)
+            c3 = nn.Conv3d(hidden_channels, 1, kernel_size, padding=pad)
+            # Zero-init final projection layer so unrolled network starts cleanly at exact A^+ y baseline
+            nn.init.zeros_(c3.weight)
+            nn.init.zeros_(c3.bias)
+            self.blocks.append(nn.Sequential(c1, nn.ReLU(inplace=True), c2, nn.ReLU(inplace=True), c3))
+
+
 # =============================================================================
 # 5. FLAT BINARY `CNNW` SERIALIZATION, PARSER & AUTOMATED C-AVX2 PARITY GATE
 # =============================================================================
@@ -653,17 +707,23 @@ CNNW_MAGIC = 0x434E4E57
 
 
 def export_weights_to_bin(model: nn.Module, filepath: str) -> Dict[str, int]:
-    """Export 1D or 2D unrolled model weights to flat binary CNNW format (v1..v4)."""
+    """Export 1D, 2D, or 3D unrolled model weights to flat binary CNNW format (v1..v5)."""
     os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
     conv0 = model.blocks[0][0]
     in_ch = int(conv0.in_channels)
     hid_ch = int(conv0.out_channels)
+    is_3d = isinstance(conv0, nn.Conv3d)
     is_2d = isinstance(conv0, nn.Conv2d)
     k_sz = int(conv0.kernel_size[0])
     if k_sz % 2 == 0 or k_sz < 1:
         raise ValueError(f"CNNW requires positive odd kernel_size, got {k_sz}.")
 
-    ver = (4 if in_ch >= 2 else 3) if is_2d else (2 if in_ch >= 2 else 1)
+    if is_3d:
+        ver = 5
+    elif is_2d:
+        ver = 4 if in_ch >= 2 else 3
+    else:
+        ver = 2 if in_ch >= 2 else 1
 
     with open(filepath, "wb") as f:
         f.write(struct.pack("<5I", CNNW_MAGIC, len(model.blocks), ver, hid_ch, k_sz))
@@ -676,6 +736,11 @@ def export_weights_to_bin(model: nn.Module, filepath: str) -> Dict[str, int]:
             b1.tofile(f)
             w2.tofile(f)
             b2.tofile(f)
+            if ver == 5:
+                w3 = np.ascontiguousarray(block[4].weight.detach().cpu().numpy(), dtype=np.float32)
+                b3 = np.ascontiguousarray(block[4].bias.detach().cpu().numpy(), dtype=np.float32)
+                w3.tofile(f)
+                b3.tofile(f)
 
     return {
         "num_blocks": len(model.blocks),
@@ -683,29 +748,31 @@ def export_weights_to_bin(model: nn.Module, filepath: str) -> Dict[str, int]:
         "in_channels": in_ch,
         "hidden_channels": hid_ch,
         "kernel_size": k_sz,
-        "spatial_dims": 2 if is_2d else 1,
+        "spatial_dims": 3 if is_3d else (2 if is_2d else 1),
         "bytes": os.path.getsize(filepath),
     }
 
 
 def load_weights_from_bin(filepath: str) -> Dict[str, object]:
-    """Parse a CNNW v1..v4 flat binary file from disk (matching C++ `UnrolledWeights::parse_buffer`)."""
+    """Parse a CNNW v1..v5 flat binary file from disk (matching C++ `UnrolledWeights::parse_buffer`)."""
     with open(filepath, "rb") as f:
         raw = f.read()
     if len(raw) < 20:
         raise ValueError("File too small for CNNW header.")
     magic, num_blocks, ver, hid_ch, k_sz = struct.unpack("<5I", raw[:20])
-    if magic != CNNW_MAGIC or ver not in (1, 2, 3, 4):
+    if magic != CNNW_MAGIC or ver not in (1, 2, 3, 4, 5):
         raise ValueError(f"Invalid CNNW header: magic=0x{magic:08X}, version={ver}.")
 
-    sdim = 2 if ver >= 3 else 1
-    in_ch = 2 if ver in (2, 4) else 1
-    k_elems = k_sz * k_sz if sdim == 2 else k_sz
+    sdim = 3 if ver == 5 else (2 if ver >= 3 else 1)
+    in_ch = 2 if ver in (2, 4, 5) else 1
+    k_elems = (k_sz ** 3) if sdim == 3 else ((k_sz * k_sz) if sdim == 2 else k_sz)
     w1_elems = hid_ch * in_ch * k_elems
     b1_elems = hid_ch
-    w2_elems = hid_ch * k_elems
-    b2_elems = 1
-    block_floats = w1_elems + b1_elems + w2_elems + b2_elems
+    w2_elems = (hid_ch * hid_ch * k_elems) if ver == 5 else (hid_ch * k_elems)
+    b2_elems = hid_ch if ver == 5 else 1
+    w3_elems = (hid_ch * k_elems) if ver == 5 else 0
+    b3_elems = 1 if ver == 5 else 0
+    block_floats = w1_elems + b1_elems + w2_elems + b2_elems + w3_elems + b3_elems
     expected_bytes = 20 + num_blocks * block_floats * 4
     if len(raw) < expected_bytes:
         raise ValueError(f"Truncated CNNW file: {len(raw)} < {expected_bytes} bytes.")
@@ -718,7 +785,13 @@ def load_weights_from_bin(filepath: str) -> Dict[str, object]:
         b1 = floats[idx:idx + b1_elems]; idx += b1_elems
         w2 = floats[idx:idx + w2_elems]; idx += w2_elems
         b2 = floats[idx:idx + b2_elems]; idx += b2_elems
-        blocks.append({"w1": w1, "b1": b1, "w2": w2, "b2": b2})
+        entry = {"w1": w1, "b1": b1, "w2": w2, "b2": b2}
+        if ver == 5:
+            w3 = floats[idx:idx + w3_elems]; idx += w3_elems
+            b3 = floats[idx:idx + b3_elems]; idx += b3_elems
+            entry["w3"] = w3
+            entry["b3"] = b3
+        blocks.append(entry)
 
     return {
         "num_blocks": num_blocks,
@@ -750,7 +823,40 @@ def verify_c_avx2_network_parity(model: nn.Module, filepath: str, spatial_size: 
     with torch.no_grad():
         for b_idx, blk_py in enumerate(model.blocks):
             blk_c = parsed["blocks"][b_idx]
-            if sdim == 2:
+            if sdim == 3:
+                D = H = W = min(16, max(8, spatial_size))
+                n = D * H * W
+                x_np = rng.standard_normal((1, in_ch, D, H, W), dtype=np.float32)
+                y_py = blk_py(torch.from_numpy(x_np)).numpy().reshape(-1)
+
+                in_flat = aligned_empty_f32(in_ch * n, 64)
+                np.copyto(in_flat, x_np.reshape(-1))
+                hid1_buf = aligned_empty_f32(hid_ch * n, 64)
+                hid2_buf = aligned_empty_f32(hid_ch * n, 64)
+                out_buf = aligned_empty_f32(n, 64)
+
+                lib.conv3d_forward_fused_relu_avx2(
+                    in_flat.ctypes.data_as(c_float_p),
+                    blk_c["w1"].ctypes.data_as(c_float_p),
+                    blk_c["b1"].ctypes.data_as(c_float_p),
+                    hid1_buf.ctypes.data_as(c_float_p),
+                    in_ch, hid_ch, k_sz, D, H, W,
+                )
+                lib.conv3d_forward_fused_relu_avx2(
+                    hid1_buf.ctypes.data_as(c_float_p),
+                    blk_c["w2"].ctypes.data_as(c_float_p),
+                    blk_c["b2"].ctypes.data_as(c_float_p),
+                    hid2_buf.ctypes.data_as(c_float_p),
+                    hid_ch, hid_ch, k_sz, D, H, W,
+                )
+                lib.conv3d_forward_avx2(
+                    hid2_buf.ctypes.data_as(c_float_p),
+                    blk_c["w3"].ctypes.data_as(c_float_p),
+                    blk_c["b3"].ctypes.data_as(c_float_p),
+                    out_buf.ctypes.data_as(c_float_p),
+                    hid_ch, 1, k_sz, D, H, W,
+                )
+            elif sdim == 2:
                 H = W = spatial_size
                 n = H * W
                 x_np = rng.standard_normal((1, in_ch, H, W), dtype=np.float32)

@@ -115,17 +115,20 @@ concept LinearOperatorLike = requires(
 };
 
 struct UnrolledBlockWeights {
-    std::span<const float> w1; // 1D: [H, IC, K] | 2D: [H, IC, K, K]
+    std::span<const float> w1; // 1D: [H, IC, K] | 2D: [H, IC, K, K] | 3D(v5): [H, 2, K, K, K]
     std::span<const float> b1; // [H]
-    std::span<const float> w2; // 1D: [1, H, K]  | 2D: [1, H, K, K]
-    std::span<const float> b2; // [1]
+    std::span<const float> w2; // 1D: [1, H, K]  | 2D: [1, H, K, K]  | 3D(v5): [H, H, K, K, K]
+    std::span<const float> b2; // [1] (v1..v4) or [H] (v5)
+    std::span<const float> w3; // empty (v1..v4) or [1, H, K, K, K] (v5)
+    std::span<const float> b3; // empty (v1..v4) or [1] (v5)
 };
 
 /* Zero-copy mmap (or owned buffer) container for flat binary unrolled weights (.bin)
  * version == 1: 1D-CNN, in_channels = 1 (primal x)
  * version == 2: 1D-CNN, in_channels = 2 (Primal-Dual ADMM [v, u])
  * version == 3: 2D-CNN, in_channels = 1 (2D spatial tomography/imagery)
- * version == 4: 2D-CNN, in_channels = 2 (2D Primal-Dual ADMM [v, u]) */
+ * version == 4: 2D-CNN, in_channels = 2 (2D Primal-Dual ADMM [v, u])
+ * version == 5: 3D-CNN, in_channels = 2 (3-layer 3D Spatial Primal-Dual ADMM [v_3d, u_3d]) */
 class UnrolledWeights {
 public:
     UnrolledWeights() = default;
@@ -151,6 +154,7 @@ public:
     [[nodiscard]] uint32_t in_channels() const noexcept { return in_channels_; }
     [[nodiscard]] uint32_t spatial_dims() const noexcept { return spatial_dims_; }
     [[nodiscard]] bool     is_2d() const noexcept { return spatial_dims_ == 2u; }
+    [[nodiscard]] bool     is_3d() const noexcept { return spatial_dims_ == 3u; }
     [[nodiscard]] uint32_t hidden_channels() const noexcept { return hidden_channels_; }
     [[nodiscard]] uint32_t kernel_size() const noexcept { return kernel_size_; }
     [[nodiscard]] const std::vector<UnrolledBlockWeights>& blocks() const noexcept { return blocks_; }
@@ -184,9 +188,11 @@ struct ConstrainedSolverConfig {
     // Snodo 3: Primal-Dual / ADMM Unrolled mode
     bool   use_admm{false};
     float  admm_rho{1.0f};
-    // Optional explicit 2D spatial shape (if 0 and weights.is_2d(), inferred as sqrt(N) x sqrt(N))
-    size_t spatial_height{0};
-    size_t spatial_width{0};
+    // Optional explicit 2D/3D spatial shape & Hilbert-3D unfolding order
+    size_t   spatial_depth{0};
+    size_t   spatial_height{0};
+    size_t   spatial_width{0};
+    uint32_t hilbert_bits{0};
 };
 
 class ConstrainedSolver {
@@ -236,7 +242,8 @@ public:
         std::memcpy(x_cur.data(), x_range.data(), n * sizeof(float));
 
         const size_t H = weights_.hidden_channels();
-        auto hidden = (H > 0) ? arena.allocate_span<float>(H * n, 64) : std::span<float>{};
+        const size_t hid_mult = weights_.is_3d() ? (2u * H + 1u) : H;
+        auto hidden = (hid_mult > 0) ? arena.allocate_span<float>(hid_mult * n, 64) : std::span<float>{};
 
         auto project_meas = [&](std::span<const float> src, std::span<float> dst) {
             if (cfg.one_bit_mode) {

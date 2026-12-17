@@ -1371,3 +1371,381 @@ void conv2d_forward_fused_relu_avx2(
         input, weights, bias, output,
         in_channels, out_channels, kernel_height, kernel_width, height, width, 1);
 }
+
+/* ==========================================================================
+ * 3D SPATIAL CONVOLUTION KERNELS (CNNW v5: Dual Scalar Reference + AVX2/FMA)
+ * ========================================================================== */
+
+void conv3d_forward_scalar(
+    const float* restrict input,
+    const float* restrict weights,
+    const float* restrict bias,
+    float* restrict output,
+    size_t in_channels,
+    size_t out_channels,
+    size_t kernel_size,
+    size_t depth,
+    size_t height,
+    size_t width)
+{
+    if (in_channels == 0 || out_channels == 0 || kernel_size == 0 ||
+        depth == 0 || height == 0 || width == 0) {
+        return;
+    }
+    const ptrdiff_t pad = (ptrdiff_t)(kernel_size / 2);
+    const ptrdiff_t d_s = (ptrdiff_t)depth;
+    const ptrdiff_t h_s = (ptrdiff_t)height;
+    const ptrdiff_t w_s = (ptrdiff_t)width;
+    const size_t vol_stride = depth * height * width;
+    const size_t k_vol      = kernel_size * kernel_size * kernel_size;
+
+    for (size_t oc = 0; oc < out_channels; ++oc) {
+        const float b_val = bias ? bias[oc] : 0.0f;
+        float* restrict out_ch = output + oc * vol_stride;
+        for (ptrdiff_t z = 0; z < d_s; ++z) {
+            for (ptrdiff_t y = 0; y < h_s; ++y) {
+                float* restrict out_row = out_ch + ((size_t)z * height + (size_t)y) * width;
+                for (ptrdiff_t x = 0; x < w_s; ++x) {
+                    float acc = b_val;
+                    for (size_t ic = 0; ic < in_channels; ++ic) {
+                        const float* restrict in_ch = input + ic * vol_stride;
+                        const float* restrict w_ker = weights + (oc * in_channels + ic) * k_vol;
+                        for (size_t kd = 0; kd < kernel_size; ++kd) {
+                            const ptrdiff_t iz = z + (ptrdiff_t)kd - pad;
+                            if (iz < 0 || iz >= d_s) continue;
+                            for (size_t kh = 0; kh < kernel_size; ++kh) {
+                                const ptrdiff_t iy = y + (ptrdiff_t)kh - pad;
+                                if (iy < 0 || iy >= h_s) continue;
+                                const float* restrict in_row = in_ch + ((size_t)iz * height + (size_t)iy) * width;
+                                const float* restrict w_row  = w_ker + (kd * kernel_size + kh) * kernel_size;
+                                for (size_t kw = 0; kw < kernel_size; ++kw) {
+                                    const ptrdiff_t ix = x + (ptrdiff_t)kw - pad;
+                                    if (ix >= 0 && ix < w_s) {
+                                        acc += w_row[kw] * in_row[ix];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    out_row[x] = acc;
+                }
+            }
+        }
+    }
+}
+
+static void conv3d_forward_impl_avx2(
+    const float* restrict input,
+    const float* restrict weights,
+    const float* restrict bias,
+    float* restrict output,
+    size_t in_channels,
+    size_t out_channels,
+    size_t kernel_size,
+    size_t depth,
+    size_t height,
+    size_t width,
+    int fuse_relu)
+{
+    if (in_channels == 0 || out_channels == 0 || kernel_size == 0 ||
+        depth == 0 || height == 0 || width == 0) {
+        return;
+    }
+#ifdef __AVX2__
+    if (kernel_size != 3 || width > 256) {
+        conv3d_forward_scalar(
+            input, weights, bias, output,
+            in_channels, out_channels, kernel_size, depth, height, width);
+        if (fuse_relu) relu_epilogue_avx2(output, out_channels * depth * height * width);
+        return;
+    }
+
+    const size_t vol_stride = depth * height * width;
+    const size_t oc_blocks  = out_channels / 4;
+    const __m256 v_zero     = _mm256_setzero_ps();
+
+#ifdef _OPENMP
+    const int nt = (g_hw_cfg.omp_threads_conv2d > 0) ? g_hw_cfg.omp_threads_conv2d : omp_get_max_threads();
+    const size_t total_work = out_channels * in_channels * 27u * vol_stride;
+#endif
+
+    /* 1. 4-OC Register-Tiled 3x3x3 Fast Path (zero register spill for W=16 submaps!) */
+    if (oc_blocks > 0) {
+#ifdef _OPENMP
+        #pragma omp parallel for collapse(2) schedule(static) num_threads(nt) \
+            if(nt > 1 && total_work >= g_hw_cfg.omp_min_work_conv2d && (oc_blocks * depth) >= 4)
+#endif
+        for (size_t ocb = 0; ocb < oc_blocks; ++ocb) {
+            for (size_t z = 0; z < depth; ++z) {
+                const size_t oc0 = ocb * 4;
+                const size_t kd_start = (z == 0) ? 1u : 0u;
+                const size_t kd_end   = (z + 1 == depth) ? 2u : 3u;
+                const float b0 = bias ? bias[oc0 + 0] : 0.0f;
+                const float b1 = bias ? bias[oc0 + 1] : 0.0f;
+                const float b2 = bias ? bias[oc0 + 2] : 0.0f;
+                const float b3 = bias ? bias[oc0 + 3] : 0.0f;
+
+                float pad_row[260];
+                pad_row[0] = 0.0f;
+                pad_row[width + 1] = 0.0f;
+
+                for (size_t y = 0; y < height; ++y) {
+                    const size_t kh_start = (y == 0) ? 1u : 0u;
+                    const size_t kh_end   = (y + 1 == height) ? 2u : 3u;
+                    const size_t row_off  = (z * height + y) * width;
+                    float* restrict out0  = output + (oc0 + 0) * vol_stride + row_off;
+                    float* restrict out1  = output + (oc0 + 1) * vol_stride + row_off;
+                    float* restrict out2  = output + (oc0 + 2) * vol_stride + row_off;
+                    float* restrict out3  = output + (oc0 + 3) * vol_stride + row_off;
+
+                    if (width == 16) {
+                        __m256 c0_lo = _mm256_set1_ps(b0), c0_hi = c0_lo;
+                        __m256 c1_lo = _mm256_set1_ps(b1), c1_hi = c1_lo;
+                        __m256 c2_lo = _mm256_set1_ps(b2), c2_hi = c2_lo;
+                        __m256 c3_lo = _mm256_set1_ps(b3), c3_hi = c3_lo;
+
+                        for (size_t ic = 0; ic < in_channels; ++ic) {
+                            const float* restrict in_ch = input + ic * vol_stride;
+                            const float* restrict w0_ic = weights + ((oc0 + 0) * in_channels + ic) * 27u;
+                            const float* restrict w1_ic = weights + ((oc0 + 1) * in_channels + ic) * 27u;
+                            const float* restrict w2_ic = weights + ((oc0 + 2) * in_channels + ic) * 27u;
+                            const float* restrict w3_ic = weights + ((oc0 + 3) * in_channels + ic) * 27u;
+
+                            for (size_t kd = kd_start; kd < kd_end; ++kd) {
+                                const size_t iz = z + kd - 1u;
+                                for (size_t kh = kh_start; kh < kh_end; ++kh) {
+                                    const size_t iy = y + kh - 1u;
+                                    const float* restrict src_row = in_ch + (iz * height + iy) * 16u;
+                                    _mm256_storeu_ps(pad_row + 1, _mm256_loadu_ps(src_row));
+                                    _mm256_storeu_ps(pad_row + 9, _mm256_loadu_ps(src_row + 8));
+
+                                    const __m256 v0_lo = _mm256_loadu_ps(pad_row + 0);
+                                    const __m256 v1_lo = _mm256_loadu_ps(pad_row + 1);
+                                    const __m256 v2_lo = _mm256_loadu_ps(pad_row + 2);
+                                    const __m256 v0_hi = _mm256_loadu_ps(pad_row + 8);
+                                    const __m256 v1_hi = _mm256_loadu_ps(pad_row + 9);
+                                    const __m256 v2_hi = _mm256_loadu_ps(pad_row + 10);
+
+                                    const size_t koff = (kd * 3u + kh) * 3u;
+                                    __m256 wk;
+                                    wk = _mm256_set1_ps(w0_ic[koff + 0]); c0_lo = _mm256_fmadd_ps(wk, v0_lo, c0_lo); c0_hi = _mm256_fmadd_ps(wk, v0_hi, c0_hi);
+                                    wk = _mm256_set1_ps(w0_ic[koff + 1]); c0_lo = _mm256_fmadd_ps(wk, v1_lo, c0_lo); c0_hi = _mm256_fmadd_ps(wk, v1_hi, c0_hi);
+                                    wk = _mm256_set1_ps(w0_ic[koff + 2]); c0_lo = _mm256_fmadd_ps(wk, v2_lo, c0_lo); c0_hi = _mm256_fmadd_ps(wk, v2_hi, c0_hi);
+
+                                    wk = _mm256_set1_ps(w1_ic[koff + 0]); c1_lo = _mm256_fmadd_ps(wk, v0_lo, c1_lo); c1_hi = _mm256_fmadd_ps(wk, v0_hi, c1_hi);
+                                    wk = _mm256_set1_ps(w1_ic[koff + 1]); c1_lo = _mm256_fmadd_ps(wk, v1_lo, c1_lo); c1_hi = _mm256_fmadd_ps(wk, v1_hi, c1_hi);
+                                    wk = _mm256_set1_ps(w1_ic[koff + 2]); c1_lo = _mm256_fmadd_ps(wk, v2_lo, c1_lo); c1_hi = _mm256_fmadd_ps(wk, v2_hi, c1_hi);
+
+                                    wk = _mm256_set1_ps(w2_ic[koff + 0]); c2_lo = _mm256_fmadd_ps(wk, v0_lo, c2_lo); c2_hi = _mm256_fmadd_ps(wk, v0_hi, c2_hi);
+                                    wk = _mm256_set1_ps(w2_ic[koff + 1]); c2_lo = _mm256_fmadd_ps(wk, v1_lo, c2_lo); c2_hi = _mm256_fmadd_ps(wk, v1_hi, c2_hi);
+                                    wk = _mm256_set1_ps(w2_ic[koff + 2]); c2_lo = _mm256_fmadd_ps(wk, v2_lo, c2_lo); c2_hi = _mm256_fmadd_ps(wk, v2_hi, c2_hi);
+
+                                    wk = _mm256_set1_ps(w3_ic[koff + 0]); c3_lo = _mm256_fmadd_ps(wk, v0_lo, c3_lo); c3_hi = _mm256_fmadd_ps(wk, v0_hi, c3_hi);
+                                    wk = _mm256_set1_ps(w3_ic[koff + 1]); c3_lo = _mm256_fmadd_ps(wk, v1_lo, c3_lo); c3_hi = _mm256_fmadd_ps(wk, v1_hi, c3_hi);
+                                    wk = _mm256_set1_ps(w3_ic[koff + 2]); c3_lo = _mm256_fmadd_ps(wk, v2_lo, c3_lo); c3_hi = _mm256_fmadd_ps(wk, v2_hi, c3_hi);
+                                }
+                            }
+                        }
+
+                        if (fuse_relu) {
+                            c0_lo = _mm256_max_ps(c0_lo, v_zero); c0_hi = _mm256_max_ps(c0_hi, v_zero);
+                            c1_lo = _mm256_max_ps(c1_lo, v_zero); c1_hi = _mm256_max_ps(c1_hi, v_zero);
+                            c2_lo = _mm256_max_ps(c2_lo, v_zero); c2_hi = _mm256_max_ps(c2_hi, v_zero);
+                            c3_lo = _mm256_max_ps(c3_lo, v_zero); c3_hi = _mm256_max_ps(c3_hi, v_zero);
+                        }
+                        _mm256_storeu_ps(out0, c0_lo); _mm256_storeu_ps(out0 + 8, c0_hi);
+                        _mm256_storeu_ps(out1, c1_lo); _mm256_storeu_ps(out1 + 8, c1_hi);
+                        _mm256_storeu_ps(out2, c2_lo); _mm256_storeu_ps(out2 + 8, c2_hi);
+                        _mm256_storeu_ps(out3, c3_lo); _mm256_storeu_ps(out3 + 8, c3_hi);
+                    } else {
+                        size_t x = 0;
+                        for (; x + 8 <= width; x += 8) {
+                            __m256 c0 = _mm256_set1_ps(b0);
+                            __m256 c1 = _mm256_set1_ps(b1);
+                            __m256 c2 = _mm256_set1_ps(b2);
+                            __m256 c3 = _mm256_set1_ps(b3);
+                            for (size_t ic = 0; ic < in_channels; ++ic) {
+                                const float* restrict in_ch = input + ic * vol_stride;
+                                const float* restrict w0_ic = weights + ((oc0 + 0) * in_channels + ic) * 27u;
+                                const float* restrict w1_ic = weights + ((oc0 + 1) * in_channels + ic) * 27u;
+                                const float* restrict w2_ic = weights + ((oc0 + 2) * in_channels + ic) * 27u;
+                                const float* restrict w3_ic = weights + ((oc0 + 3) * in_channels + ic) * 27u;
+                                for (size_t kd = kd_start; kd < kd_end; ++kd) {
+                                    const size_t iz = z + kd - 1u;
+                                    for (size_t kh = kh_start; kh < kh_end; ++kh) {
+                                        const size_t iy = y + kh - 1u;
+                                        memcpy(pad_row + 1, in_ch + (iz * height + iy) * width, width * sizeof(float));
+                                        const __m256 v0 = _mm256_loadu_ps(pad_row + x + 0);
+                                        const __m256 v1 = _mm256_loadu_ps(pad_row + x + 1);
+                                        const __m256 v2 = _mm256_loadu_ps(pad_row + x + 2);
+                                        const size_t koff = (kd * 3u + kh) * 3u;
+                                        c0 = _mm256_fmadd_ps(_mm256_set1_ps(w0_ic[koff + 0]), v0, c0);
+                                        c0 = _mm256_fmadd_ps(_mm256_set1_ps(w0_ic[koff + 1]), v1, c0);
+                                        c0 = _mm256_fmadd_ps(_mm256_set1_ps(w0_ic[koff + 2]), v2, c0);
+                                        c1 = _mm256_fmadd_ps(_mm256_set1_ps(w1_ic[koff + 0]), v0, c1);
+                                        c1 = _mm256_fmadd_ps(_mm256_set1_ps(w1_ic[koff + 1]), v1, c1);
+                                        c1 = _mm256_fmadd_ps(_mm256_set1_ps(w1_ic[koff + 2]), v2, c1);
+                                        c2 = _mm256_fmadd_ps(_mm256_set1_ps(w2_ic[koff + 0]), v0, c2);
+                                        c2 = _mm256_fmadd_ps(_mm256_set1_ps(w2_ic[koff + 1]), v1, c2);
+                                        c2 = _mm256_fmadd_ps(_mm256_set1_ps(w2_ic[koff + 2]), v2, c2);
+                                        c3 = _mm256_fmadd_ps(_mm256_set1_ps(w3_ic[koff + 0]), v0, c3);
+                                        c3 = _mm256_fmadd_ps(_mm256_set1_ps(w3_ic[koff + 1]), v1, c3);
+                                        c3 = _mm256_fmadd_ps(_mm256_set1_ps(w3_ic[koff + 2]), v2, c3);
+                                    }
+                                }
+                            }
+                            if (fuse_relu) {
+                                c0 = _mm256_max_ps(c0, v_zero);
+                                c1 = _mm256_max_ps(c1, v_zero);
+                                c2 = _mm256_max_ps(c2, v_zero);
+                                c3 = _mm256_max_ps(c3, v_zero);
+                            }
+                            _mm256_storeu_ps(out0 + x, c0);
+                            _mm256_storeu_ps(out1 + x, c1);
+                            _mm256_storeu_ps(out2 + x, c2);
+                            _mm256_storeu_ps(out3 + x, c3);
+                        }
+                        for (; x < width; ++x) {
+                            float a0 = b0, a1 = b1, a2 = b2, a3 = b3;
+                            for (size_t ic = 0; ic < in_channels; ++ic) {
+                                const float* restrict in_ch = input + ic * vol_stride;
+                                const float* restrict w0_ic = weights + ((oc0 + 0) * in_channels + ic) * 27u;
+                                const float* restrict w1_ic = weights + ((oc0 + 1) * in_channels + ic) * 27u;
+                                const float* restrict w2_ic = weights + ((oc0 + 2) * in_channels + ic) * 27u;
+                                const float* restrict w3_ic = weights + ((oc0 + 3) * in_channels + ic) * 27u;
+                                for (size_t kd = kd_start; kd < kd_end; ++kd) {
+                                    const size_t iz = z + kd - 1u;
+                                    for (size_t kh = kh_start; kh < kh_end; ++kh) {
+                                        const size_t iy = y + kh - 1u;
+                                        const float* restrict src_row = in_ch + (iz * height + iy) * width;
+                                        const size_t koff = (kd * 3u + kh) * 3u;
+                                        for (size_t kw = 0; kw < 3u; ++kw) {
+                                            const ptrdiff_t ix = (ptrdiff_t)x + (ptrdiff_t)kw - 1;
+                                            if (ix >= 0 && ix < (ptrdiff_t)width) {
+                                                const float sv = src_row[ix];
+                                                a0 += w0_ic[koff + kw] * sv;
+                                                a1 += w1_ic[koff + kw] * sv;
+                                                a2 += w2_ic[koff + kw] * sv;
+                                                a3 += w3_ic[koff + kw] * sv;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            out0[x] = (fuse_relu && a0 < 0.0f) ? 0.0f : a0;
+                            out1[x] = (fuse_relu && a1 < 0.0f) ? 0.0f : a1;
+                            out2[x] = (fuse_relu && a2 < 0.0f) ? 0.0f : a2;
+                            out3[x] = (fuse_relu && a3 < 0.0f) ? 0.0f : a3;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* 2. Remainder Output Channels (e.g. final projection layer out_channels = 1) */
+    for (size_t oc = oc_blocks * 4; oc < out_channels; ++oc) {
+        const float b_val = bias ? bias[oc] : 0.0f;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) num_threads(nt) \
+            if(nt > 1 && (in_channels * 27u * vol_stride) >= g_hw_cfg.omp_min_work_conv2d && depth >= 4)
+#endif
+        for (size_t z = 0; z < depth; ++z) {
+            const size_t kd_start = (z == 0) ? 1u : 0u;
+            const size_t kd_end   = (z + 1 == depth) ? 2u : 3u;
+            float pad_row[260];
+            pad_row[0] = 0.0f;
+            pad_row[width + 1] = 0.0f;
+
+            for (size_t y = 0; y < height; ++y) {
+                const size_t kh_start = (y == 0) ? 1u : 0u;
+                const size_t kh_end   = (y + 1 == height) ? 2u : 3u;
+                float* restrict out_row = output + oc * vol_stride + (z * height + y) * width;
+
+                size_t x = 0;
+                for (; x + 8 <= width; x += 8) {
+                    __m256 acc = _mm256_set1_ps(b_val);
+                    for (size_t ic = 0; ic < in_channels; ++ic) {
+                        const float* restrict in_ch = input + ic * vol_stride;
+                        const float* restrict w_ic  = weights + (oc * in_channels + ic) * 27u;
+                        for (size_t kd = kd_start; kd < kd_end; ++kd) {
+                            const size_t iz = z + kd - 1u;
+                            for (size_t kh = kh_start; kh < kh_end; ++kh) {
+                                const size_t iy = y + kh - 1u;
+                                memcpy(pad_row + 1, in_ch + (iz * height + iy) * width, width * sizeof(float));
+                                const size_t koff = (kd * 3u + kh) * 3u;
+                                acc = _mm256_fmadd_ps(_mm256_set1_ps(w_ic[koff + 0]), _mm256_loadu_ps(pad_row + x + 0), acc);
+                                acc = _mm256_fmadd_ps(_mm256_set1_ps(w_ic[koff + 1]), _mm256_loadu_ps(pad_row + x + 1), acc);
+                                acc = _mm256_fmadd_ps(_mm256_set1_ps(w_ic[koff + 2]), _mm256_loadu_ps(pad_row + x + 2), acc);
+                            }
+                        }
+                    }
+                    if (fuse_relu) acc = _mm256_max_ps(acc, v_zero);
+                    _mm256_storeu_ps(out_row + x, acc);
+                }
+                for (; x < width; ++x) {
+                    float acc = b_val;
+                    for (size_t ic = 0; ic < in_channels; ++ic) {
+                        const float* restrict in_ch = input + ic * vol_stride;
+                        const float* restrict w_ic  = weights + (oc * in_channels + ic) * 27u;
+                        for (size_t kd = kd_start; kd < kd_end; ++kd) {
+                            const size_t iz = z + kd - 1u;
+                            for (size_t kh = kh_start; kh < kh_end; ++kh) {
+                                const size_t iy = y + kh - 1u;
+                                const float* restrict src_row = in_ch + (iz * height + iy) * width;
+                                const size_t koff = (kd * 3u + kh) * 3u;
+                                for (size_t kw = 0; kw < 3u; ++kw) {
+                                    const ptrdiff_t ix = (ptrdiff_t)x + (ptrdiff_t)kw - 1;
+                                    if (ix >= 0 && ix < (ptrdiff_t)width) {
+                                        acc += w_ic[koff + kw] * src_row[ix];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    out_row[x] = (fuse_relu && acc < 0.0f) ? 0.0f : acc;
+                }
+            }
+        }
+    }
+#else
+    conv3d_forward_scalar(
+        input, weights, bias, output,
+        in_channels, out_channels, kernel_size, depth, height, width);
+    if (fuse_relu) relu_epilogue_scalar(output, out_channels * depth * height * width);
+#endif
+}
+
+void conv3d_forward_avx2(
+    const float* restrict input,
+    const float* restrict weights,
+    const float* restrict bias,
+    float* restrict output,
+    size_t in_channels,
+    size_t out_channels,
+    size_t kernel_size,
+    size_t depth,
+    size_t height,
+    size_t width)
+{
+    conv3d_forward_impl_avx2(
+        input, weights, bias, output,
+        in_channels, out_channels, kernel_size, depth, height, width, 0);
+}
+
+void conv3d_forward_fused_relu_avx2(
+    const float* restrict input,
+    const float* restrict weights,
+    const float* restrict bias,
+    float* restrict output,
+    size_t in_channels,
+    size_t out_channels,
+    size_t kernel_size,
+    size_t depth,
+    size_t height,
+    size_t width)
+{
+    conv3d_forward_impl_avx2(
+        input, weights, bias, output,
+        in_channels, out_channels, kernel_size, depth, height, width, 1);
+}
