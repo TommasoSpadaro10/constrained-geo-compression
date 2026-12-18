@@ -31,7 +31,7 @@ function Invoke-SyncToServer {
     Write-Host "[remote] Syncing workspace sources -> ${RemoteHost}:${RemoteDir} ..." -ForegroundColor Cyan
     Push-Location $RepoRoot
     try {
-        $items = @("CMakeLists.txt", "README.md", "include", "src", "tests", "benchmarks", "python", "docs", "models") |
+        $items = @("CMakeLists.txt", "README.md", "include", "src", "tests", "benchmarks", "python", "scripts", "docs", "models") |
             Where-Object { Test-Path $_ }
         $tmpTar = Join-Path $env:TEMP ("cgc_sync_" + [guid]::NewGuid().ToString("N") + ".tgz")
         try {
@@ -88,6 +88,7 @@ cmake --build build -j2
 ./build/bench_roofline
 ./build/bench_wine_inference
 if [ -x ./build/bench_octomap_swarm ]; then ./build/bench_octomap_swarm; fi
+if [ -x ./build/bench_sdrbench ]; then ./build/bench_sdrbench; fi
 "@
     }
     "demo" {
