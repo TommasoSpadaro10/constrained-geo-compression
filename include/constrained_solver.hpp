@@ -92,6 +92,26 @@ inline void admm_z_u_update_avx2(
     }
 }
 
+/* Central-difference 3D Euclidean gradient magnitude ||grad(vol)||_2 (zero heap allocation) */
+inline void compute_grad3d_mag(const float* vol, float* grad_out, size_t D, size_t H, size_t W) noexcept {
+    for (size_t z = 0; z < D; ++z) {
+        const size_t zm = (z > 0) ? (z - 1) : 0;
+        const size_t zp = (z + 1 < D) ? (z + 1) : (D - 1);
+        for (size_t y = 0; y < H; ++y) {
+            const size_t ym = (y > 0) ? (y - 1) : 0;
+            const size_t yp = (y + 1 < H) ? (y + 1) : (H - 1);
+            for (size_t x = 0; x < W; ++x) {
+                const size_t xm = (x > 0) ? (x - 1) : 0;
+                const size_t xp = (x + 1 < W) ? (x + 1) : (W - 1);
+                const float gx = 0.5f * (vol[(z * H + y) * W + xp] - vol[(z * H + y) * W + xm]);
+                const float gy = 0.5f * (vol[(z * H + yp) * W + x] - vol[(z * H + ym) * W + x]);
+                const float gz = 0.5f * (vol[(zp * H + y) * W + x] - vol[(zm * H + y) * W + x]);
+                grad_out[(z * H + y) * W + x] = std::sqrt(gx * gx + gy * gy + gz * gz + 1e-12f);
+            }
+        }
+    }
+}
+
 } // namespace detail
 
 /* Snodo 5: C++20 Concept for compile-time static operator dispatch (zero vtable overhead) */
@@ -128,7 +148,8 @@ struct UnrolledBlockWeights {
  * version == 2: 1D-CNN, in_channels = 2 (Primal-Dual ADMM [v, u])
  * version == 3: 2D-CNN, in_channels = 1 (2D spatial tomography/imagery)
  * version == 4: 2D-CNN, in_channels = 2 (2D Primal-Dual ADMM [v, u])
- * version == 5: 3D-CNN, in_channels = 2 (3-layer 3D Spatial Primal-Dual ADMM [v_3d, u_3d]) */
+ * version == 5: 3D-CNN, in_channels = 2 (3-layer 3D Spatial Primal-Dual ADMM [v_3d, u_3d])
+ * version == 6: 3D-CNN, in_channels = 4 (Physics-Conditioned 3D ADMM [v_3d, u_3d, x_range_3d, |grad_3d(x_range)|]) */
 class UnrolledWeights {
 public:
     UnrolledWeights() = default;
@@ -264,7 +285,11 @@ public:
                 constraints::apply_box(z_cur, cfg.box_min, cfg.box_max);
             }
             std::memset(u_cur.data(), 0, n * sizeof(float));
-            auto dual_in = (weights_.in_channels() == 2u) ? arena.allocate_span<float>(2 * n, 64) : std::span<float>{};
+            const size_t ic_n = weights_.in_channels();
+            auto dual_in = (ic_n >= 2u) ? arena.allocate_span<float>(ic_n * n, 64) : std::span<float>{};
+            if (ic_n == 4u) {
+                prepare_physics_cond(x_range.data(), dual_in.data() + 2 * n, dual_in.data() + 3 * n, n, cfg);
+            }
 
             for (const auto& blk : weights_.blocks()) {
                 detail::vec_sub_avx2(z_cur.data(), u_cur.data(), v_arg.data(), n);
@@ -281,7 +306,11 @@ public:
             return;
         }
 
-        auto dual_in = (weights_.in_channels() == 2u) ? arena.allocate_span<float>(2 * n, 64) : std::span<float>{};
+        const size_t ic_n = weights_.in_channels();
+        auto dual_in = (ic_n >= 2u) ? arena.allocate_span<float>(ic_n * n, 64) : std::span<float>{};
+        if (ic_n == 4u) {
+            prepare_physics_cond(x_range.data(), dual_in.data() + 2 * n, dual_in.data() + 3 * n, n, cfg);
+        }
 
         for (const auto& blk : weights_.blocks()) {
             eval_block(blk, x_cur.data(), nullptr, dual_in.data(), hidden.data(), delta.data(), n, cfg);
@@ -300,6 +329,13 @@ public:
     }
 
 private:
+    void prepare_physics_cond(
+        const float* x_range,
+        float* x_range_3d_out,
+        float* grad_mag_3d_out,
+        size_t n,
+        const Config& cfg) const;
+
     void eval_block(
         const UnrolledBlockWeights& blk,
         const float* primal_in,

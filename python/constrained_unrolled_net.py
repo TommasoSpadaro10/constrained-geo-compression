@@ -106,6 +106,9 @@ def get_c_lib(so_path: Optional[str] = None) -> ctypes.CDLL:
     ]
     lib.conv3d_forward_fused_relu_avx2.restype = None
 
+    lib.dct3d_16_get_mode_order.argtypes = [ctypes.POINTER(ctypes.c_uint16)]
+    lib.dct3d_16_get_mode_order.restype = None
+
     lib.relu_epilogue_avx2.argtypes = [c_float_p, c_sz]
     lib.relu_epilogue_avx2.restype = None
 
@@ -667,21 +670,22 @@ class ConstrainedUnrolledNet2D(nn.Module):
 
 
 class ADMMUnrolledNet3D(nn.Module):
-    """CNNW v5: 3-Layer 3D Euclidean Spatial Primal-Dual ADMM Unrolled Network `[v_3d, u_3d]`.
-    Each unrolled block sees all 26 true 3D neighbors across two nonlinear 3x3x3 feature stages
-    before synthesizing the residual update (`7x7x7` receptive field per ADMM step)."""
+    """CNNW v5/v6: 3-Layer 3D Euclidean Spatial Primal-Dual ADMM Unrolled Network.
+    - in_channels=2 (CNNW v5): `[v_3d, u_3d]`
+    - in_channels=4 (CNNW v6): Physics-Conditioned `[v_3d, u_3d, x_range_3d, |grad_3d(x_range)|]`"""
 
     def __init__(
         self,
-        num_steps: int = 5,
+        num_steps: int = 4,
         hidden_channels: int = 16,
         kernel_size: int = 3,
         box_min: float = -1.0,
         box_max: float = 1.0,
+        in_channels: int = 2,
     ):
         super().__init__()
         self.num_steps = num_steps
-        self.in_channels = 2
+        self.in_channels = in_channels
         self.hidden_channels = hidden_channels
         self.kernel_size = kernel_size
         self.box_min = box_min
@@ -690,13 +694,21 @@ class ADMMUnrolledNet3D(nn.Module):
 
         self.blocks = nn.ModuleList()
         for _ in range(num_steps):
-            c1 = nn.Conv3d(2, hidden_channels, kernel_size, padding=pad)
+            c1 = nn.Conv3d(in_channels, hidden_channels, kernel_size, padding=pad)
             c2 = nn.Conv3d(hidden_channels, hidden_channels, kernel_size, padding=pad)
             c3 = nn.Conv3d(hidden_channels, 1, kernel_size, padding=pad)
             # Zero-init final projection layer so unrolled network starts cleanly at exact A^+ y baseline
             nn.init.zeros_(c3.weight)
             nn.init.zeros_(c3.bias)
             self.blocks.append(nn.Sequential(c1, nn.ReLU(inplace=True), c2, nn.ReLU(inplace=True), c3))
+
+
+def get_dct3d_mode_order() -> np.ndarray:
+    """Return exact 4096-element 3D-DCT-II mode ordering table matching C11 `dct3d_16_get_mode_order`."""
+    lib = get_c_lib()
+    out = np.empty(4096, dtype=np.uint16)
+    lib.dct3d_16_get_mode_order(out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)))
+    return out.astype(np.int64)
 
 
 # =============================================================================
@@ -707,7 +719,7 @@ CNNW_MAGIC = 0x434E4E57
 
 
 def export_weights_to_bin(model: nn.Module, filepath: str) -> Dict[str, int]:
-    """Export 1D, 2D, or 3D unrolled model weights to flat binary CNNW format (v1..v5)."""
+    """Export 1D, 2D, or 3D unrolled model weights to flat binary CNNW format (v1..v6)."""
     os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
     conv0 = model.blocks[0][0]
     in_ch = int(conv0.in_channels)
@@ -719,7 +731,7 @@ def export_weights_to_bin(model: nn.Module, filepath: str) -> Dict[str, int]:
         raise ValueError(f"CNNW requires positive odd kernel_size, got {k_sz}.")
 
     if is_3d:
-        ver = 5
+        ver = 6 if in_ch >= 4 else 5
     elif is_2d:
         ver = 4 if in_ch >= 2 else 3
     else:
@@ -736,7 +748,7 @@ def export_weights_to_bin(model: nn.Module, filepath: str) -> Dict[str, int]:
             b1.tofile(f)
             w2.tofile(f)
             b2.tofile(f)
-            if ver == 5:
+            if ver >= 5:
                 w3 = np.ascontiguousarray(block[4].weight.detach().cpu().numpy(), dtype=np.float32)
                 b3 = np.ascontiguousarray(block[4].bias.detach().cpu().numpy(), dtype=np.float32)
                 w3.tofile(f)
@@ -754,24 +766,24 @@ def export_weights_to_bin(model: nn.Module, filepath: str) -> Dict[str, int]:
 
 
 def load_weights_from_bin(filepath: str) -> Dict[str, object]:
-    """Parse a CNNW v1..v5 flat binary file from disk (matching C++ `UnrolledWeights::parse_buffer`)."""
+    """Parse a CNNW v1..v6 flat binary file from disk (matching C++ `UnrolledWeights::parse_buffer`)."""
     with open(filepath, "rb") as f:
         raw = f.read()
     if len(raw) < 20:
         raise ValueError("File too small for CNNW header.")
     magic, num_blocks, ver, hid_ch, k_sz = struct.unpack("<5I", raw[:20])
-    if magic != CNNW_MAGIC or ver not in (1, 2, 3, 4, 5):
+    if magic != CNNW_MAGIC or ver not in (1, 2, 3, 4, 5, 6):
         raise ValueError(f"Invalid CNNW header: magic=0x{magic:08X}, version={ver}.")
 
-    sdim = 3 if ver == 5 else (2 if ver >= 3 else 1)
-    in_ch = 2 if ver in (2, 4, 5) else 1
+    sdim = 3 if ver >= 5 else (2 if ver >= 3 else 1)
+    in_ch = 4 if ver == 6 else (2 if ver in (2, 4, 5) else 1)
     k_elems = (k_sz ** 3) if sdim == 3 else ((k_sz * k_sz) if sdim == 2 else k_sz)
     w1_elems = hid_ch * in_ch * k_elems
     b1_elems = hid_ch
-    w2_elems = (hid_ch * hid_ch * k_elems) if ver == 5 else (hid_ch * k_elems)
-    b2_elems = hid_ch if ver == 5 else 1
-    w3_elems = (hid_ch * k_elems) if ver == 5 else 0
-    b3_elems = 1 if ver == 5 else 0
+    w2_elems = (hid_ch * hid_ch * k_elems) if ver >= 5 else (hid_ch * k_elems)
+    b2_elems = hid_ch if ver >= 5 else 1
+    w3_elems = (hid_ch * k_elems) if ver >= 5 else 0
+    b3_elems = 1 if ver >= 5 else 0
     block_floats = w1_elems + b1_elems + w2_elems + b2_elems + w3_elems + b3_elems
     expected_bytes = 20 + num_blocks * block_floats * 4
     if len(raw) < expected_bytes:
@@ -786,7 +798,7 @@ def load_weights_from_bin(filepath: str) -> Dict[str, object]:
         w2 = floats[idx:idx + w2_elems]; idx += w2_elems
         b2 = floats[idx:idx + b2_elems]; idx += b2_elems
         entry = {"w1": w1, "b1": b1, "w2": w2, "b2": b2}
-        if ver == 5:
+        if ver >= 5:
             w3 = floats[idx:idx + w3_elems]; idx += w3_elems
             b3 = floats[idx:idx + b3_elems]; idx += b3_elems
             entry["w3"] = w3

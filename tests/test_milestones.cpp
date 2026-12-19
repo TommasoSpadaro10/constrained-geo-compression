@@ -2529,6 +2529,56 @@ static void test_cnnw_v5_conv3d_and_solver() {
     std::cout << "[PASS] CNNW v5 - 3D Spatial Conv3D (3x3x3 AVX2/OpenMP) + Hilbert3D ADMM Range-Nullspace Solver\n";
 }
 
+static void test_dct3d_and_cnnw_v6() {
+    std::mt19937 rng(20261219u);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    nn::MemoryArena arena(16 * 1024 * 1024, 64);
+    const size_t used_before = arena.used();
+
+    std::vector<float> x(4096), y_sc(4096), y_avx(4096), x_rec(4096), scratch(4096);
+    for (float& v : x) v = dist(rng);
+
+    dct3d_16_forward_scalar(x.data(), y_sc.data(), scratch.data());
+    dct3d_16_forward_avx2(x.data(), y_avx.data(), scratch.data());
+    float max_diff_fwd = 0.0f;
+    for (size_t i = 0; i < 4096; ++i) max_diff_fwd = std::max(max_diff_fwd, std::abs(y_sc[i] - y_avx[i]));
+    check_true(max_diff_fwd < 1e-4f, "dct3d_16_forward_avx2 matches scalar reference");
+
+    dct3d_16_inverse_avx2(y_avx.data(), x_rec.data(), scratch.data());
+    float max_diff_inv = 0.0f;
+    for (size_t i = 0; i < 4096; ++i) max_diff_inv = std::max(max_diff_inv, std::abs(x[i] - x_rec[i]));
+    check_true(max_diff_inv < 1e-5f, "dct3d_16_inverse_avx2(dct3d_16_forward_avx2(x)) == x exact orthonormality");
+
+    /* DCT3DOperator + CNNW v6 (IC=4 physics-conditioned [v, u, x_range, |grad(x_range)|]) */
+    constexpr size_t M = 288;
+    nn::DCT3DOperator dct_op(M, 1u);
+    nn::UnrolledWeights w6 = nn::UnrolledWeights::make_random(2, 8, 3, 777, 0.05f, 4, 3);
+    check_true(w6.version() == 6u && w6.is_3d() && w6.in_channels() == 4u, "CNNW v6 metadata valid (IC=4)");
+
+    nn::ConstrainedSolver solver(w6);
+    std::vector<float> y(M), x_hat(4096), ax(M);
+    dct_op.forward(x, y, arena);
+
+    nn::ConstrainedSolver::Config cfg{};
+    cfg.use_admm = true;
+    cfg.use_box_constraint = true;
+    cfg.box_min = -1.5f;
+    cfg.box_max =  1.5f;
+    cfg.enforce_final_nullspace = true;
+
+    solver.solve_static(dct_op, y, x_hat, arena, cfg);
+    dct_op.forward(x_hat, ax, arena);
+    double err2 = 0.0;
+    for (size_t i = 0; i < M; ++i) {
+        double d = static_cast<double>(ax[i]) - static_cast<double>(y[i]);
+        err2 += d * d;
+    }
+    check_true(std::sqrt(err2) < 1e-5, "DCT3DOperator + CNNW v6 ConstrainedSolver satisfies ||Ax - y||_2 < 1e-5");
+    check_true(arena.used() == used_before, "DCT3DOperator + CNNW v6 zero MemoryArena leak");
+
+    std::cout << "[PASS] DCT3D-II AVX2 & CNNW v6 Physics-Conditioned [v, u, x_range, |grad|] Range-Nullspace Solver\n";
+}
+
 int main() {
     std::cout << "====================================================================\n";
     std::cout << "  HYPERURANION SCIENTIFIC & NEURAL ENGINE - QA VERIFICATION SUITE   \n";
@@ -2559,6 +2609,7 @@ int main() {
     test_batched_gemm_and_fused_conv();
     test_hw_profile_json_loader();
     test_cnnw_v5_conv3d_and_solver();
+    test_dct3d_and_cnnw_v6();
     std::cout << "====================================================================\n";
     std::cout << "  TUTTI I TEST INVARIANTI E BENCHMARK SUPERATI CON SUCCESSO!        \n";
     std::cout << "====================================================================\n";

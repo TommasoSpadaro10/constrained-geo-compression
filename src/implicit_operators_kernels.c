@@ -735,3 +735,248 @@ void stream_copy_avx2(const float* src, float* dst, size_t n) {
 #endif
     memcpy(dst, src, n * sizeof(float));
 }
+
+/* ==========================================================================
+ * 5. SEPARABLE ORTHONORMAL 3D-DCT-II (16x16x16 = 4096) — DUAL SCALAR + AVX2
+ * ========================================================================== */
+
+static float g_dct16_fwd[16][16];
+static float g_dct16_inv[16][16];
+static uint16_t g_dct3d_mode_order[4096];
+static int g_dct16_initialized = 0;
+
+static void init_dct16_tables(void) {
+    if (g_dct16_initialized) return;
+    const double pi = 3.14159265358979323846;
+    const double s_norm = sqrt(2.0 / 16.0);
+    const double s_dc   = sqrt(1.0 / 16.0);
+    for (int k = 0; k < 16; ++k) {
+        const double scale = (k == 0) ? s_dc : s_norm;
+        for (int i = 0; i < 16; ++i) {
+            float v = (float)(scale * cos(pi * ((double)i + 0.5) * (double)k / 16.0));
+            g_dct16_fwd[k][i] = v;
+            g_dct16_inv[i][k] = v;
+        }
+    }
+
+    /* Deterministic 3D frequency ordering sorted by (r2, l1, kz, ky, kx) */
+    uint32_t keys[4096];
+    uint16_t idxs[4096];
+    for (uint32_t kz = 0; kz < 16; ++kz) {
+        for (uint32_t ky = 0; ky < 16; ++ky) {
+            for (uint32_t kx = 0; kx < 16; ++kx) {
+                uint32_t id = (kz << 8) | (ky << 4) | kx;
+                uint32_t r2 = kz * kz + ky * ky + kx * kx;
+                uint32_t l1 = kz + ky + kx;
+                keys[id] = (r2 << 18) | (l1 << 12) | id;
+                idxs[id] = (uint16_t)id;
+            }
+        }
+    }
+    /* Simple in-place shell sort (4096 elements, runs once in < 0.1 ms) */
+    for (size_t gap = 2048; gap > 0; gap >>= 1) {
+        for (size_t i = gap; i < 4096; ++i) {
+            uint32_t tk = keys[i];
+            uint16_t ti = idxs[i];
+            size_t j = i;
+            while (j >= gap && keys[j - gap] > tk) {
+                keys[j] = keys[j - gap];
+                idxs[j] = idxs[j - gap];
+                j -= gap;
+            }
+            keys[j] = tk;
+            idxs[j] = ti;
+        }
+    }
+    memcpy(g_dct3d_mode_order, idxs, sizeof(g_dct3d_mode_order));
+    g_dct16_initialized = 1;
+}
+
+void dct3d_16_get_mode_order(uint16_t* out_order_4096) {
+    init_dct16_tables();
+    if (out_order_4096) {
+        memcpy(out_order_4096, g_dct3d_mode_order, 4096 * sizeof(uint16_t));
+    }
+}
+
+static void dct3d_16_exec_scalar(const float* in, float* out, float* scratch, const float M[16][16]) {
+    /* Stage 1: Z axis -> scratch */
+    for (size_t y = 0; y < 16; ++y) {
+        for (size_t kz = 0; kz < 16; ++kz) {
+            float* dst = scratch + (kz * 16 + y) * 16;
+            for (size_t x = 0; x < 16; ++x) {
+                float acc = 0.0f;
+                for (size_t z = 0; z < 16; ++z) {
+                    acc += M[kz][z] * in[(z * 16 + y) * 16 + x];
+                }
+                dst[x] = acc;
+            }
+        }
+    }
+    /* Stage 2: Y axis -> out */
+    for (size_t kz = 0; kz < 16; ++kz) {
+        for (size_t ky = 0; ky < 16; ++ky) {
+            float* dst = out + (kz * 16 + ky) * 16;
+            for (size_t x = 0; x < 16; ++x) {
+                float acc = 0.0f;
+                for (size_t y = 0; y < 16; ++y) {
+                    acc += M[ky][y] * scratch[(kz * 16 + y) * 16 + x];
+                }
+                dst[x] = acc;
+            }
+        }
+    }
+    /* Stage 3: X axis in-place per 16-float row */
+    for (size_t row = 0; row < 256; ++row) {
+        float* ptr = out + row * 16;
+        float tmp_row[16];
+        for (size_t kx = 0; kx < 16; ++kx) {
+            float acc = 0.0f;
+            for (size_t x = 0; x < 16; ++x) {
+                acc += M[kx][x] * ptr[x];
+            }
+            tmp_row[kx] = acc;
+        }
+        memcpy(ptr, tmp_row, 16 * sizeof(float));
+    }
+}
+
+void dct3d_16_forward_scalar(const float* in, float* out, float* scratch) {
+    init_dct16_tables();
+    dct3d_16_exec_scalar(in, out, scratch, g_dct16_fwd);
+}
+
+void dct3d_16_inverse_scalar(const float* in, float* out, float* scratch) {
+    init_dct16_tables();
+    dct3d_16_exec_scalar(in, out, scratch, g_dct16_inv);
+}
+
+#ifdef __AVX2__
+static inline float dct_hsum256_ps(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s  = _mm_add_ps(lo, hi);
+    s = _mm_hadd_ps(s, s);
+    s = _mm_hadd_ps(s, s);
+    return _mm_cvtss_f32(s);
+}
+#endif
+
+static void dct3d_16_exec_avx2(const float* in, float* out, float* scratch, const float M[16][16]) {
+#ifdef __AVX2__
+    /* Stage 1: Z axis -> scratch (4 kz rows tiled x 2 YMM vectors = 8 YMM accumulators) */
+    for (size_t y = 0; y < 16; ++y) {
+        for (size_t kz = 0; kz < 16; kz += 4) {
+            __m256 a0_lo = _mm256_setzero_ps(), a0_hi = _mm256_setzero_ps();
+            __m256 a1_lo = _mm256_setzero_ps(), a1_hi = _mm256_setzero_ps();
+            __m256 a2_lo = _mm256_setzero_ps(), a2_hi = _mm256_setzero_ps();
+            __m256 a3_lo = _mm256_setzero_ps(), a3_hi = _mm256_setzero_ps();
+            for (size_t z = 0; z < 16; ++z) {
+                const float* src = in + (z * 16 + y) * 16;
+                __m256 v_lo = _mm256_loadu_ps(src);
+                __m256 v_hi = _mm256_loadu_ps(src + 8);
+                __m256 w;
+                w = _mm256_set1_ps(M[kz + 0][z]); a0_lo = _mm256_fmadd_ps(w, v_lo, a0_lo); a0_hi = _mm256_fmadd_ps(w, v_hi, a0_hi);
+                w = _mm256_set1_ps(M[kz + 1][z]); a1_lo = _mm256_fmadd_ps(w, v_lo, a1_lo); a1_hi = _mm256_fmadd_ps(w, v_hi, a1_hi);
+                w = _mm256_set1_ps(M[kz + 2][z]); a2_lo = _mm256_fmadd_ps(w, v_lo, a2_lo); a2_hi = _mm256_fmadd_ps(w, v_hi, a2_hi);
+                w = _mm256_set1_ps(M[kz + 3][z]); a3_lo = _mm256_fmadd_ps(w, v_lo, a3_lo); a3_hi = _mm256_fmadd_ps(w, v_hi, a3_hi);
+            }
+            _mm256_storeu_ps(scratch + ((kz + 0) * 16 + y) * 16, a0_lo);
+            _mm256_storeu_ps(scratch + ((kz + 0) * 16 + y) * 16 + 8, a0_hi);
+            _mm256_storeu_ps(scratch + ((kz + 1) * 16 + y) * 16, a1_lo);
+            _mm256_storeu_ps(scratch + ((kz + 1) * 16 + y) * 16 + 8, a1_hi);
+            _mm256_storeu_ps(scratch + ((kz + 2) * 16 + y) * 16, a2_lo);
+            _mm256_storeu_ps(scratch + ((kz + 2) * 16 + y) * 16 + 8, a2_hi);
+            _mm256_storeu_ps(scratch + ((kz + 3) * 16 + y) * 16, a3_lo);
+            _mm256_storeu_ps(scratch + ((kz + 3) * 16 + y) * 16 + 8, a3_hi);
+        }
+    }
+    /* Stage 2: Y axis -> out (4 ky rows tiled x 2 YMM vectors) */
+    for (size_t kz = 0; kz < 16; ++kz) {
+        const float* slab_in = scratch + kz * 256;
+        float* slab_out = out + kz * 256;
+        for (size_t ky = 0; ky < 16; ky += 4) {
+            __m256 a0_lo = _mm256_setzero_ps(), a0_hi = _mm256_setzero_ps();
+            __m256 a1_lo = _mm256_setzero_ps(), a1_hi = _mm256_setzero_ps();
+            __m256 a2_lo = _mm256_setzero_ps(), a2_hi = _mm256_setzero_ps();
+            __m256 a3_lo = _mm256_setzero_ps(), a3_hi = _mm256_setzero_ps();
+            for (size_t y = 0; y < 16; ++y) {
+                const float* src = slab_in + y * 16;
+                __m256 v_lo = _mm256_loadu_ps(src);
+                __m256 v_hi = _mm256_loadu_ps(src + 8);
+                __m256 w;
+                w = _mm256_set1_ps(M[ky + 0][y]); a0_lo = _mm256_fmadd_ps(w, v_lo, a0_lo); a0_hi = _mm256_fmadd_ps(w, v_hi, a0_hi);
+                w = _mm256_set1_ps(M[ky + 1][y]); a1_lo = _mm256_fmadd_ps(w, v_lo, a1_lo); a1_hi = _mm256_fmadd_ps(w, v_hi, a1_hi);
+                w = _mm256_set1_ps(M[ky + 2][y]); a2_lo = _mm256_fmadd_ps(w, v_lo, a2_lo); a2_hi = _mm256_fmadd_ps(w, v_hi, a2_hi);
+                w = _mm256_set1_ps(M[ky + 3][y]); a3_lo = _mm256_fmadd_ps(w, v_lo, a3_lo); a3_hi = _mm256_fmadd_ps(w, v_hi, a3_hi);
+            }
+            _mm256_storeu_ps(slab_out + (ky + 0) * 16, a0_lo);
+            _mm256_storeu_ps(slab_out + (ky + 0) * 16 + 8, a0_hi);
+            _mm256_storeu_ps(slab_out + (ky + 1) * 16, a1_lo);
+            _mm256_storeu_ps(slab_out + (ky + 1) * 16 + 8, a1_hi);
+            _mm256_storeu_ps(slab_out + (ky + 2) * 16, a2_lo);
+            _mm256_storeu_ps(slab_out + (ky + 2) * 16 + 8, a2_hi);
+            _mm256_storeu_ps(slab_out + (ky + 3) * 16, a3_lo);
+            _mm256_storeu_ps(slab_out + (ky + 3) * 16 + 8, a3_hi);
+        }
+    }
+    /* Stage 3: X axis in-place per 16-float row */
+    for (size_t row = 0; row < 256; ++row) {
+        float* ptr = out + row * 16;
+        __m256 r_lo = _mm256_loadu_ps(ptr);
+        __m256 r_hi = _mm256_loadu_ps(ptr + 8);
+        float tmp_row[16];
+        for (size_t kx = 0; kx < 16; ++kx) {
+            __m256 p = _mm256_fmadd_ps(_mm256_loadu_ps(M[kx]), r_lo, _mm256_mul_ps(_mm256_loadu_ps(M[kx] + 8), r_hi));
+            tmp_row[kx] = dct_hsum256_ps(p);
+        }
+        _mm256_storeu_ps(ptr, _mm256_loadu_ps(tmp_row));
+        _mm256_storeu_ps(ptr + 8, _mm256_loadu_ps(tmp_row + 8));
+    }
+#else
+    dct3d_16_exec_scalar(in, out, scratch, M);
+#endif
+}
+
+void dct3d_16_forward_avx2(const float* in, float* out, float* scratch) {
+    init_dct16_tables();
+    dct3d_16_exec_avx2(in, out, scratch, g_dct16_fwd);
+}
+
+void dct3d_16_inverse_avx2(const float* in, float* out, float* scratch) {
+    init_dct16_tables();
+    dct3d_16_exec_avx2(in, out, scratch, g_dct16_inv);
+}
+
+void dct3d_16_subsampled_forward_avx2(
+    const float* in_3d,
+    float* y_out,
+    const uint16_t* mode_indices,
+    size_t m,
+    float* scratch)
+{
+    /* scratch needs >= 8192 floats: [0..4095] full spectrum, [4096..8191] stage scratch */
+    float* spec = scratch;
+    float* tmp  = scratch + 4096;
+    dct3d_16_forward_avx2(in_3d, spec, tmp);
+    for (size_t i = 0; i < m; ++i) {
+        y_out[i] = spec[mode_indices[i]];
+    }
+}
+
+void dct3d_16_subsampled_adjoint_avx2(
+    const float* y_in,
+    float* out_3d,
+    const uint16_t* mode_indices,
+    size_t m,
+    float* scratch)
+{
+    /* scratch needs >= 8192 floats: [0..4095] sparse spectrum, [4096..8191] stage scratch */
+    float* spec = scratch;
+    float* tmp  = scratch + 4096;
+    memset(spec, 0, 4096 * sizeof(float));
+    for (size_t i = 0; i < m; ++i) {
+        spec[mode_indices[i]] = y_in[i];
+    }
+    dct3d_16_inverse_avx2(spec, out_3d, tmp);
+}

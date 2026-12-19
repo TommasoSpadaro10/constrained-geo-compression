@@ -103,6 +103,18 @@ void radon2d_fbp_q16_16(
 /* Non-Temporal Streaming Store per array allineati a 32/64 byte */
 void stream_copy_avx2(const float* src, float* dst, size_t n);
 
+/* --- Separable Orthonormal 3D-DCT-II (16x16x16 = 4096 voxels) ---
+ * Exact tight-frame homomorphic 3D spectral operator: A = S_low * (C_16 x C_16 x C_16),
+ * where A * A^T = I_M => A^+ = A^T and A(sum X_k) = sum A(X_k).
+ * `scratch` must provide >= 4096 floats from MemoryArena (zero heap allocation). */
+void dct3d_16_get_mode_order(uint16_t* out_order_4096);
+void dct3d_16_forward_scalar(const float* in, float* out, float* scratch);
+void dct3d_16_inverse_scalar(const float* in, float* out, float* scratch);
+void dct3d_16_forward_avx2(const float* in, float* out, float* scratch);
+void dct3d_16_inverse_avx2(const float* in, float* out, float* scratch);
+void dct3d_16_subsampled_forward_avx2(const float* in_3d, float* y_out, const uint16_t* mode_indices, size_t m, float* scratch);
+void dct3d_16_subsampled_adjoint_avx2(const float* y_in, float* out_3d, const uint16_t* mode_indices, size_t m, float* scratch);
+
 #ifdef __cplusplus
 }
 #endif

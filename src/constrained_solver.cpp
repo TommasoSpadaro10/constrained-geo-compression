@@ -117,8 +117,8 @@ void UnrolledWeights::parse_buffer(const uint8_t* data, size_t size_bytes) {
     const uint32_t hidden_channels = hdr[3];
     const uint32_t kernel_size     = hdr[4];
 
-    if (version < 1u || version > 5u) {
-        throw std::runtime_error("UnrolledWeights: invalid CNNW version (expected 1..5).");
+    if (version < 1u || version > 6u) {
+        throw std::runtime_error("UnrolledWeights: invalid CNNW version (expected 1..6).");
     }
     if (num_blocks < 1u || num_blocks > 1024u) {
         throw std::runtime_error("UnrolledWeights: invalid num_blocks (expected 1..1024).");
@@ -130,9 +130,10 @@ void UnrolledWeights::parse_buffer(const uint8_t* data, size_t size_bytes) {
         throw std::runtime_error("UnrolledWeights: invalid kernel_size (expected odd integer in 1..63).");
     }
 
-    // v1: 1D IC=1 | v2: 1D IC=2 | v3: 2D IC=1 | v4: 2D IC=2 | v5: 3D IC=2 (3-layer 3D block)
-    const uint32_t spatial_dims = (version == 5u) ? 3u : ((version >= 3u) ? 2u : 1u);
-    const uint32_t in_channels  = (version == 2u || version == 4u || version == 5u) ? 2u : 1u;
+    // v1: 1D IC=1 | v2: 1D IC=2 | v3: 2D IC=1 | v4: 2D IC=2 | v5: 3D IC=2 | v6: 3D IC=4 (Physics-Conditioned)
+    const uint32_t spatial_dims = (version >= 5u) ? 3u : ((version >= 3u) ? 2u : 1u);
+    const uint32_t in_channels  = (version == 6u) ? 4u : ((version == 2u || version == 4u || version == 5u) ? 2u : 1u);
+    const bool is_3layer_3d     = (version >= 5u);
 
     const size_t k_elems = (spatial_dims == 3u)
         ? (static_cast<size_t>(kernel_size) * kernel_size * kernel_size)
@@ -142,12 +143,12 @@ void UnrolledWeights::parse_buffer(const uint8_t* data, size_t size_bytes) {
 
     const size_t w1_elems = static_cast<size_t>(hidden_channels) * in_channels * k_elems;
     const size_t b1_elems = static_cast<size_t>(hidden_channels);
-    const size_t w2_elems = (version == 5u)
+    const size_t w2_elems = is_3layer_3d
         ? (static_cast<size_t>(hidden_channels) * hidden_channels * k_elems)
         : (static_cast<size_t>(hidden_channels) * k_elems);
-    const size_t b2_elems = (version == 5u) ? static_cast<size_t>(hidden_channels) : 1u;
-    const size_t w3_elems = (version == 5u) ? (static_cast<size_t>(hidden_channels) * k_elems) : 0u;
-    const size_t b3_elems = (version == 5u) ? 1u : 0u;
+    const size_t b2_elems = is_3layer_3d ? static_cast<size_t>(hidden_channels) : 1u;
+    const size_t w3_elems = is_3layer_3d ? (static_cast<size_t>(hidden_channels) * k_elems) : 0u;
+    const size_t b3_elems = is_3layer_3d ? 1u : 0u;
     const size_t block_floats = w1_elems + b1_elems + w2_elems + b2_elems + w3_elems + b3_elems;
 
     if (block_floats > (SIZE_MAX - sizeof(hdr)) / (static_cast<size_t>(num_blocks) * sizeof(float))) {
@@ -176,7 +177,7 @@ void UnrolledWeights::parse_buffer(const uint8_t* data, size_t size_bytes) {
         blk.b1 = std::span<const float>(fptr, b1_elems); fptr += b1_elems;
         blk.w2 = std::span<const float>(fptr, w2_elems); fptr += w2_elems;
         blk.b2 = std::span<const float>(fptr, b2_elems); fptr += b2_elems;
-        if (version == 5u) {
+        if (is_3layer_3d) {
             blk.w3 = std::span<const float>(fptr, w3_elems); fptr += w3_elems;
             blk.b3 = std::span<const float>(fptr, b3_elems); fptr += b3_elems;
         }
@@ -224,17 +225,18 @@ UnrolledWeights UnrolledWeights::make_random(
     }
 
     const uint32_t sdim = (spatial_dims >= 3u) ? 3u : ((spatial_dims == 2u) ? 2u : 1u);
-    const uint32_t ic   = (sdim == 3u || in_channels >= 2u) ? 2u : 1u;
+    const uint32_t ic   = (sdim == 3u && in_channels >= 4u) ? 4u : ((sdim == 3u || in_channels >= 2u) ? 2u : 1u);
     uint32_t ver = 1u;
     if (sdim == 1u && ic == 2u) ver = 2u;
     else if (sdim == 2u && ic == 1u) ver = 3u;
     else if (sdim == 2u && ic == 2u) ver = 4u;
-    else if (sdim == 3u) ver = 5u;
+    else if (sdim == 3u && ic == 2u) ver = 5u;
+    else if (sdim == 3u && ic == 4u) ver = 6u;
 
     const size_t k_elems = (sdim == 3u)
         ? (static_cast<size_t>(kernel_size) * kernel_size * kernel_size)
         : ((sdim == 2u) ? (static_cast<size_t>(kernel_size) * kernel_size) : static_cast<size_t>(kernel_size));
-    const size_t block_floats = (ver == 5u)
+    const size_t block_floats = (ver >= 5u)
         ? (static_cast<size_t>(hidden_channels) * ic * k_elems
            + static_cast<size_t>(hidden_channels)
            + static_cast<size_t>(hidden_channels) * hidden_channels * k_elems
@@ -264,6 +266,29 @@ UnrolledWeights UnrolledWeights::make_random(
     return w;
 }
 
+void ConstrainedSolver::prepare_physics_cond(
+    const float* x_range,
+    float* x_range_3d_out,
+    float* grad_mag_3d_out,
+    size_t n,
+    const Config& cfg) const
+{
+    size_t vol_d = cfg.spatial_depth;
+    size_t vol_h = cfg.spatial_height;
+    size_t vol_w = cfg.spatial_width;
+    if (cfg.hilbert_bits > 0u) {
+        vol_d = vol_h = vol_w = static_cast<size_t>(1u) << cfg.hilbert_bits;
+        hilbert3d_unfold_tiled_avx2(x_range, x_range_3d_out, cfg.hilbert_bits);
+    } else {
+        if (vol_d == 0 || vol_h == 0 || vol_w == 0 || vol_d * vol_h * vol_w != n) {
+            size_t side = static_cast<size_t>(std::llround(std::cbrt(static_cast<double>(n))));
+            vol_d = vol_h = vol_w = side;
+        }
+        std::memcpy(x_range_3d_out, x_range, n * sizeof(float));
+    }
+    detail::compute_grad3d_mag(x_range_3d_out, grad_mag_3d_out, vol_d, vol_h, vol_w);
+}
+
 void ConstrainedSolver::eval_block(
     const UnrolledBlockWeights& blk,
     const float* primal_in,
@@ -291,7 +316,7 @@ void ConstrainedSolver::eval_block(
             std::memset(dual_stack_buf + n, 0, n * sizeof(float));
         }
         net_in = dual_stack_buf;
-    } else if (IC == 2u) {
+    } else if (IC >= 2u) {
         std::memcpy(dual_stack_buf, primal_in, n * sizeof(float));
         if (dual_u) {
             std::memcpy(dual_stack_buf + n, dual_u, n * sizeof(float));
@@ -396,7 +421,10 @@ void ConstrainedSolver::solve(
             constraints::apply_box(z_cur, cfg.box_min, cfg.box_max);
         }
         std::memset(u_cur.data(), 0, n * sizeof(float));
-        auto dual_in = (IC == 2u) ? arena.allocate_span<float>(2 * n, 64) : std::span<float>{};
+        auto dual_in = (IC >= 2u) ? arena.allocate_span<float>(IC * n, 64) : std::span<float>{};
+        if (IC == 4u) {
+            prepare_physics_cond(x_range.data(), dual_in.data() + 2 * n, dual_in.data() + 3 * n, n, cfg);
+        }
 
         for (const auto& blk : weights_.blocks()) {
             detail::vec_sub_avx2(z_cur.data(), u_cur.data(), v_arg.data(), n);
@@ -419,7 +447,10 @@ void ConstrainedSolver::solve(
         return;
     }
 
-    auto dual_in = (IC == 2u) ? arena.allocate_span<float>(2 * n, 64) : std::span<float>{};
+    auto dual_in = (IC >= 2u) ? arena.allocate_span<float>(IC * n, 64) : std::span<float>{};
+    if (IC == 4u) {
+        prepare_physics_cond(x_range.data(), dual_in.data() + 2 * n, dual_in.data() + 3 * n, n, cfg);
+    }
     for (const auto& blk : weights_.blocks()) {
         eval_block(blk, x_cur.data(), nullptr, dual_in.data(), hidden.data(), delta.data(), n, cfg);
         detail::residual_add_avx2(x_cur.data(), delta.data(), x_nn.data(), n);

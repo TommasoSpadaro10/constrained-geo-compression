@@ -521,4 +521,55 @@ private:
     const NeuralNetwork&  prior_net_;
 };
 
+/* ==========================================================================
+ * Separable Orthonormal 3D-DCT-II Operator on 16x16x16 (= 4096) Voxel Submaps
+ * A = S_low * (C_16 x C_16 x C_16), with A * A^T = I_M => A^+ = A^T.
+ * 100% linear, additively homomorphic, zero-allocation (MemoryArena).
+ * ========================================================================== */
+class DCT3DOperator final : public LinearOperator {
+public:
+    explicit DCT3DOperator(size_t m, size_t mode_offset = 1u)
+        : m_(m), mode_offset_(mode_offset)
+    {
+        if (m == 0 || mode_offset + m > 4096u) {
+            throw std::invalid_argument("DCT3DOperator: mode_offset + m must be in [1, 4096].");
+        }
+        uint16_t full_order[4096];
+        dct3d_16_get_mode_order(full_order);
+        modes_.assign(full_order + mode_offset, full_order + mode_offset + m);
+    }
+
+    [[nodiscard]] size_t domain_dim() const noexcept override { return 4096u; }
+    [[nodiscard]] size_t range_dim() const noexcept override { return m_; }
+    [[nodiscard]] bool is_tight_frame() const noexcept override { return true; }
+    [[nodiscard]] const std::vector<uint16_t>& modes() const noexcept { return modes_; }
+
+    void forward(std::span<const float> x, std::span<float> y, MemoryArena& arena) const override {
+        if (x.size() != 4096u || y.size() != m_) {
+            throw std::invalid_argument("DCT3DOperator::forward dimension mismatch.");
+        }
+        ArenaScope scope(arena);
+        float* scratch = arena.allocate<float>(8192u, 64);
+        dct3d_16_subsampled_forward_avx2(x.data(), y.data(), modes_.data(), m_, scratch);
+    }
+
+    void adjoint(std::span<const float> y, std::span<float> x, MemoryArena& arena) const override {
+        if (y.size() != m_ || x.size() != 4096u) {
+            throw std::invalid_argument("DCT3DOperator::adjoint dimension mismatch.");
+        }
+        ArenaScope scope(arena);
+        float* scratch = arena.allocate<float>(8192u, 64);
+        dct3d_16_subsampled_adjoint_avx2(y.data(), x.data(), modes_.data(), m_, scratch);
+    }
+
+    void pinv(std::span<const float> y, std::span<float> x_range, MemoryArena& arena) const override {
+        adjoint(y, x_range, arena);
+    }
+
+private:
+    size_t m_{0};
+    size_t mode_offset_{1};
+    std::vector<uint16_t> modes_;
+};
+
 } // namespace nn

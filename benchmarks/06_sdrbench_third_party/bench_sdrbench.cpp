@@ -107,6 +107,19 @@ nn::UnrolledWeights load_sdrbench_weights() {
     return nn::UnrolledWeights::make_random(4, 16, 3, 2026, 0.05f, 2, 3);
 }
 
+nn::UnrolledWeights load_sdrbench_v6_weights() {
+    const char* candidates[] = {
+        "models/unrolled_3d_sdrbench_dct_v6.bin",
+        "../models/unrolled_3d_sdrbench_dct_v6.bin"
+    };
+    for (const char* p : candidates) {
+        if (std::ifstream(p, std::ios::binary).good()) {
+            return nn::UnrolledWeights::load_mmap(p);
+        }
+    }
+    return nn::UnrolledWeights::make_random(3, 16, 3, 20261219, 0.02f, 4, 3);
+}
+
 /* ============================================================================
  * 1. OFFICIAL THIRD-PARTY LLNL ZFP 3D CODEC (Fixed-Rate Mode)
  * ============================================================================ */
@@ -294,6 +307,219 @@ void hypr_decode_field_3d(
 }
 
 /* ============================================================================
+ * 3B. HYPR-DCT3D 3-BAND HOMOMORPHIC CODEC + PHYSICS-CONDITIONED CNNW v6
+ *     Exact 256B / 512B / 1024B MTU packets, 100% additive homomorphic,
+ *     zero-allocation MemoryArena hot path, exact zero-mean DC conservation.
+ * ============================================================================ */
+
+struct alignas(4) HyprDct3dHeader {
+    uint32_t magic;
+    uint8_t  version;
+    uint8_t  flags;
+    uint16_t grid_dim;
+    uint16_t m_lo;
+    uint16_t m_mid;
+    uint16_t m_hi;
+    uint16_t reserved;
+    float    mu;
+    float    scale_lo;
+    float    scale_mid;
+    float    scale_hi;
+};
+static_assert(sizeof(HyprDct3dHeader) == 32u, "HyprDct3dHeader must be 32 bytes");
+
+struct HyprDct3dProfile {
+    const char* name;
+    uint16_t    m_lo;
+    uint16_t    m_mid;
+    uint16_t    m_hi;
+    size_t      packet_bytes() const noexcept {
+        return sizeof(HyprDct3dHeader) + static_cast<size_t>(m_lo) * 2u + static_cast<size_t>(m_mid) + (static_cast<size_t>(m_hi) + 1u) / 2u;
+    }
+    size_t      total_modes() const noexcept {
+        return static_cast<size_t>(m_lo) + static_cast<size_t>(m_mid) + static_cast<size_t>(m_hi);
+    }
+};
+
+constexpr HyprDct3dProfile DCT3D_256B = {"HYPR-DCT3D+v6  256B (0.50 bpv)",  32u,  64u, 192u};
+constexpr HyprDct3dProfile DCT3D_512B = {"HYPR-DCT3D+v6  512B (1.00 bpv)",  64u, 160u, 384u};
+constexpr HyprDct3dProfile DCT3D_1024B = {"HYPR-DCT3D+v6 1024B (2.00 bpv)", 128u, 384u, 704u};
+
+void hypr_dct3d_pack_bands(
+    std::span<const float> y_modes, // length = m_lo + m_mid + m_hi (modes 1..M)
+    float mu,
+    const HyprDct3dProfile& prof,
+    std::span<uint8_t> wire_pkt) noexcept
+{
+    auto band_scale = [](const float* ptr, size_t n, float qmax) noexcept -> float {
+        float mx = 0.0f;
+        for (size_t i = 0; i < n; ++i) mx = std::max(mx, std::abs(ptr[i]));
+        return (mx > 1e-12f) ? (mx / qmax) : 1.0f;
+    };
+
+    const float* p_lo  = y_modes.data();
+    const float* p_mid = p_lo + prof.m_lo;
+    const float* p_hi  = p_mid + prof.m_mid;
+
+    const float sc_lo  = band_scale(p_lo,  prof.m_lo,  32767.0f);
+    const float sc_mid = band_scale(p_mid, prof.m_mid, 127.0f);
+    const float sc_hi  = band_scale(p_hi,  prof.m_hi,  7.0f);
+
+    const float inv_lo  = 1.0f / sc_lo;
+    const float inv_mid = 1.0f / sc_mid;
+    const float inv_hi  = 1.0f / sc_hi;
+
+    HyprDct3dHeader hdr{};
+    hdr.magic     = nn::HYPR_MAGIC;
+    hdr.version   = 2u;
+    hdr.flags     = 1u;
+    hdr.grid_dim  = static_cast<uint16_t>(SUBMAP_DIM);
+    hdr.m_lo      = prof.m_lo;
+    hdr.m_mid     = prof.m_mid;
+    hdr.m_hi      = prof.m_hi;
+    hdr.reserved  = 0u;
+    hdr.mu        = mu;
+    hdr.scale_lo  = sc_lo;
+    hdr.scale_mid = sc_mid;
+    hdr.scale_hi  = sc_hi;
+    std::memcpy(wire_pkt.data(), &hdr, sizeof(HyprDct3dHeader));
+
+    uint8_t* dst = wire_pkt.data() + sizeof(HyprDct3dHeader);
+    for (size_t i = 0; i < prof.m_lo; ++i) {
+        int32_t q = static_cast<int32_t>(std::lrint(p_lo[i] * inv_lo));
+        int16_t q16 = static_cast<int16_t>(std::clamp(q, -32767, 32767));
+        std::memcpy(dst + i * 2u, &q16, sizeof(int16_t));
+    }
+    dst += static_cast<size_t>(prof.m_lo) * 2u;
+
+    for (size_t i = 0; i < prof.m_mid; ++i) {
+        int32_t q = static_cast<int32_t>(std::lrint(p_mid[i] * inv_mid));
+        dst[i] = static_cast<uint8_t>(static_cast<int8_t>(std::clamp(q, -127, 127)));
+    }
+    dst += static_cast<size_t>(prof.m_mid);
+
+    const size_t n_hi = prof.m_hi;
+    for (size_t i = 0; i < n_hi; i += 2u) {
+        int32_t q0 = std::clamp(static_cast<int32_t>(std::lrint(p_hi[i] * inv_hi)), -7, 7);
+        int32_t q1 = (i + 1u < n_hi)
+            ? std::clamp(static_cast<int32_t>(std::lrint(p_hi[i + 1u] * inv_hi)), -7, 7)
+            : 0;
+        dst[i >> 1u] = static_cast<uint8_t>(((q0 + 8) & 0x0F) | (((q1 + 8) & 0x0F) << 4u));
+    }
+}
+
+void hypr_dct3d_unpack_bands(
+    std::span<const uint8_t> wire_pkt,
+    std::span<float> y_modes_out,
+    HyprDct3dHeader& hdr_out) noexcept
+{
+    std::memcpy(&hdr_out, wire_pkt.data(), sizeof(HyprDct3dHeader));
+    const uint8_t* src = wire_pkt.data() + sizeof(HyprDct3dHeader);
+    float* dst = y_modes_out.data();
+
+    for (size_t i = 0; i < hdr_out.m_lo; ++i) {
+        int16_t q16 = 0;
+        std::memcpy(&q16, src + i * 2u, sizeof(int16_t));
+        dst[i] = static_cast<float>(q16) * hdr_out.scale_lo;
+    }
+    src += static_cast<size_t>(hdr_out.m_lo) * 2u;
+    dst += static_cast<size_t>(hdr_out.m_lo);
+
+    for (size_t i = 0; i < hdr_out.m_mid; ++i) {
+        int8_t q8 = static_cast<int8_t>(src[i]);
+        dst[i] = static_cast<float>(q8) * hdr_out.scale_mid;
+    }
+    src += static_cast<size_t>(hdr_out.m_mid);
+    dst += static_cast<size_t>(hdr_out.m_mid);
+
+    const size_t n_hi = hdr_out.m_hi;
+    for (size_t i = 0; i < n_hi; i += 2u) {
+        uint8_t byte = src[i >> 1u];
+        int32_t q0 = static_cast<int32_t>(byte & 0x0Fu) - 8;
+        dst[i] = static_cast<float>(q0) * hdr_out.scale_hi;
+        if (i + 1u < n_hi) {
+            int32_t q1 = static_cast<int32_t>((byte >> 4u) & 0x0Fu) - 8;
+            dst[i + 1u] = static_cast<float>(q1) * hdr_out.scale_hi;
+        }
+    }
+}
+
+void hypr_dct3d_encode_field(
+    std::span<const float> field_3d,
+    const nn::DCT3DOperator& dct_enc, // range_dim = M, first_mode = 1
+    const HyprDct3dProfile& prof,
+    std::span<uint8_t> wire_pkt,
+    nn::MemoryArena& arena)
+{
+    nn::ArenaScope scope(arena);
+    const size_t m = prof.total_modes();
+    auto centered = arena.allocate_span<float>(SUBMAP_N, 64);
+    auto y_meas   = arena.allocate_span<float>(m, 64);
+
+    double sum = 0.0;
+    for (float v : field_3d) sum += static_cast<double>(v);
+    const float mu = static_cast<float>(sum / static_cast<double>(SUBMAP_N));
+    for (size_t i = 0; i < SUBMAP_N; ++i) centered[i] = field_3d[i] - mu;
+
+    dct_enc.forward(centered, y_meas, arena);
+    hypr_dct3d_pack_bands(y_meas, mu, prof, wire_pkt);
+}
+
+void hypr_dct3d_decode_field(
+    std::span<const uint8_t> wire_pkt,
+    const nn::DCT3DOperator& dct_dec, // range_dim = M + 1, first_mode = 0 (enforces exact DC=0!)
+    const nn::ConstrainedSolver& solver_v6,
+    std::span<float> out_3d,
+    double& out_constraint_viol,
+    nn::MemoryArena& arena)
+{
+    nn::ArenaScope scope(arena);
+    const size_t m_full = dct_dec.range_dim();
+    const size_t m      = m_full - 1u;
+
+    auto y_full   = arena.allocate_span<float>(m_full, 64);
+    auto y_norm   = arena.allocate_span<float>(m_full, 64);
+    auto x_range  = arena.allocate_span<float>(SUBMAP_N, 64);
+    auto ax_chk   = arena.allocate_span<float>(m_full, 64);
+
+    HyprDct3dHeader hdr{};
+    y_full[0] = 0.0f; // Exact zero-mean DC conservation!
+    hypr_dct3d_unpack_bands(wire_pkt, y_full.subspan(1u, m), hdr);
+
+    // Estimate exact peak scale directly from linear A^+ y (matches training normalization peak = max(|centered|))
+    dct_dec.pinv(y_full, x_range, arena);
+    float peak = 0.0f;
+    for (size_t i = 0; i < SUBMAP_N; ++i) peak = std::max(peak, std::abs(x_range[i]));
+    const float norm_scale = std::max(1e-6f, peak);
+    const float inv_norm   = 1.0f / norm_scale;
+
+    for (size_t i = 0; i < m_full; ++i) y_norm[i] = y_full[i] * inv_norm;
+
+    nn::ConstrainedSolver::Config cfg{};
+    cfg.use_admm                = true;
+    cfg.admm_rho                = 1.0f;
+    cfg.use_box_constraint      = true;
+    cfg.box_min                 = -1.25f;
+    cfg.box_max                 =  1.25f;
+    cfg.measurement_tolerance   = 0.0f; // Exact Range-Nullspace projection on all M+1 anchored modes
+    cfg.hilbert_bits            = 0u;   // Native 3D (z, y, x) order
+    cfg.enforce_final_nullspace = true;
+
+    solver_v6.solve_static(dct_dec, y_norm, out_3d, arena, cfg);
+    for (size_t i = 0; i < SUBMAP_N; ++i) out_3d[i] *= norm_scale;
+
+    dct_dec.forward(out_3d, ax_chk, arena);
+    double max_viol = 0.0;
+    const double rel_denom = std::max(1e-9, static_cast<double>(norm_scale));
+    for (size_t i = 0; i < m_full; ++i) {
+        max_viol = std::max(max_viol, static_cast<double>(std::abs(ax_chk[i] - y_full[i])) / rel_denom);
+    }
+    out_constraint_viol = max_viol;
+
+    for (size_t i = 0; i < SUBMAP_N; ++i) out_3d[i] += hdr.mu;
+}
+
+/* ============================================================================
  * 4. HELD-OUT OFFICIAL SDRBENCH FIELD EVALUATION vs LLNL ZFP & ARGONNE SZ3
  * ============================================================================ */
 
@@ -314,6 +540,7 @@ void evaluate_heldout_field(
     size_t num_blocks,
     float global_range,
     const nn::ConstrainedSolver& solver,
+    const nn::ConstrainedSolver& solver_v6,
     nn::MemoryArena& arena)
 {
     std::cout << "\n==================================================================================================================\n";
@@ -450,6 +677,47 @@ void evaluate_heldout_field(
         record_metrics(hp.name, static_cast<double>(pkt_b * num_blocks), pkt_b, enc_s, dec_s, sq, merr);
     }
 
+    // 4. HYPR-DCT3D 3-Band Homomorphic + Physics-Conditioned CNNW v6 (256 B / 512 B / 1024 B)
+    const HyprDct3dProfile dct_profs[] = {DCT3D_256B, DCT3D_512B, DCT3D_1024B};
+    for (const auto& prof : dct_profs) {
+        const size_t m_modes = prof.total_modes();
+        const size_t pkt_b   = prof.packet_bytes();
+        nn::DCT3DOperator dct_enc(m_modes, 1u);
+        nn::DCT3DOperator dct_dec(m_modes + 1u, 0u);
+        std::vector<uint8_t> pkt(pkt_b, 0u);
+
+        // Warmup
+        {
+            double wv = 0.0;
+            hypr_dct3d_encode_field(std::span<const float>(blocks_flat.data(), SUBMAP_N), dct_enc, prof, pkt, arena);
+            hypr_dct3d_decode_field(pkt, dct_dec, solver_v6, rec, wv, arena);
+        }
+
+        double enc_s = 0.0, dec_s = 0.0, sq = 0.0, merr = 0.0, max_viol = 0.0;
+        for (size_t b = 0; b < num_blocks; ++b) {
+            std::span<const float> gt(blocks_flat.data() + b * SUBMAP_N, SUBMAP_N);
+            auto t0 = std::chrono::high_resolution_clock::now();
+            hypr_dct3d_encode_field(gt, dct_enc, prof, pkt, arena);
+            auto t1 = std::chrono::high_resolution_clock::now();
+            double viol = 0.0;
+            hypr_dct3d_decode_field(pkt, dct_dec, solver_v6, rec, viol, arena);
+            auto t2 = std::chrono::high_resolution_clock::now();
+
+            max_viol = std::max(max_viol, viol);
+            enc_s += std::chrono::duration<double>(t1 - t0).count();
+            dec_s += std::chrono::duration<double>(t2 - t1).count();
+            for (size_t i = 0; i < SUBMAP_N; ++i) {
+                double d = static_cast<double>(rec[i]) - static_cast<double>(gt[i]);
+                sq += d * d;
+            }
+            merr += block_mass_err(gt, rec);
+        }
+        if (max_viol > 1e-4) {
+            throw std::runtime_error("HYPR-DCT3D Range-Nullspace constraint violation exceeded 1e-4");
+        }
+        record_metrics(prof.name, static_cast<double>(pkt_b * num_blocks), pkt_b, enc_s, dec_s, sq, merr);
+    }
+
     constexpr double RAW_B = static_cast<double>(SUBMAP_N * sizeof(float)); // 16384 B
     std::cout << std::left  << std::setw(33) << "Third-Party / HYPR Codec"
               << std::right << std::setw(9)  << "Avg B"
@@ -513,6 +781,7 @@ private:
 void run_multidrone_plume_mesh_benchmark(
     const SDRBenchPack& pack,
     const nn::ConstrainedSolver& solver,
+    const nn::ConstrainedSolver& solver_v6,
     nn::MemoryArena& arena)
 {
     const uint32_t NX = pack.slab_nx, NY = pack.slab_ny, NZ = pack.slab_nz;
@@ -568,6 +837,10 @@ void run_multidrone_plume_mesh_benchmark(
 
     nn::SRHTOperator srht_256(SUBMAP_N, M_SINGLE_MTU, SHARED_SEED, true);
     nn::SRHTOperator srht_512(SUBMAP_N, M_DUAL_MTU,   SHARED_SEED, true);
+    nn::DCT3DOperator dct_enc_256(DCT3D_256B.total_modes(), 1u);
+    nn::DCT3DOperator dct_dec_256(DCT3D_256B.total_modes() + 1u, 0u);
+    nn::DCT3DOperator dct_enc_512(DCT3D_512B.total_modes(), 1u);
+    nn::DCT3DOperator dct_dec_512(DCT3D_512B.total_modes() + 1u, 0u);
 
     std::cout << std::left  << std::setw(7)  << "Loss"
               << std::setw(35) << "Mesh Protocol (Third-Party vs HYPR)"
@@ -579,7 +852,7 @@ void run_multidrone_plume_mesh_benchmark(
     std::cout << "------------------------------------------------------------------------------------------------------------------\n";
 
     for (double loss_p : {0.00, 0.15, 0.30}) {
-        for (int proto = 0; proto < 5; ++proto) {
+        for (int proto = 0; proto < 7; ++proto) {
             GilbertElliottRadio hop1(loss_p, 4101u);
             GilbertElliottRadio hop2(loss_p, 8209u);
 
@@ -651,7 +924,7 @@ void run_multidrone_plume_mesh_benchmark(
                                 add_chunk(fused_rec, cx, cy, cz, dbuf);
                                 rx_cnt += got;
                             }
-                        } else {
+                        } else if (proto == 3 || proto == 4) {
                             // Proto 3/4: HYPR Homomorphic Relay Aggregation (256B 1-MTU or 512B 2-MTU)
                             const size_t n_mtu = (proto == 4) ? 2u : 1u;
                             const size_t m_dim = (proto == 4) ? M_DUAL_MTU : M_SINGLE_MTU;
@@ -720,6 +993,53 @@ void run_multidrone_plume_mesh_benchmark(
                             hypr_decode_field_3d(pkt, srht_op, solver, dbuf, viol, arena);
                             add_chunk(fused_rec, cx, cy, cz, dbuf);
                             rx_cnt += got;
+                        } else {
+                            // Proto 5/6: HYPR-DCT3D 3-Band Homomorphic Relay Aggregation + CNNW v6 (256B 1-MTU or 512B 2-MTU)
+                            const bool is_512 = (proto == 6);
+                            const HyprDct3dProfile& prof = is_512 ? DCT3D_512B : DCT3D_256B;
+                            const size_t n_mtu = is_512 ? 2u : 1u;
+                            const size_t m_dim = prof.total_modes();
+                            const size_t p_len = prof.packet_bytes();
+                            const nn::DCT3DOperator& dct_enc = is_512 ? dct_enc_512 : dct_enc_256;
+                            const nn::DCT3DOperator& dct_dec = is_512 ? dct_dec_512 : dct_dec_256;
+
+                            nn::ArenaScope scope(arena);
+                            auto y_sum = arena.allocate_span<float>(m_dim, 64);
+                            auto y_tmp = arena.allocate_span<float>(m_dim, 64);
+                            std::fill(y_sum.begin(), y_sum.end(), 0.0f);
+                            float mu_sum = 0.0f;
+                            size_t got = 0;
+                            auto pkt = arena.allocate_span<uint8_t>(p_len, 64);
+
+                            for (size_t k = 0; k < K; ++k) {
+                                get_chunk(drone_fields[k], cx, cy, cz, cbuf);
+                                ++sent_cnt;
+                                hypr_dct3d_encode_field(cbuf, dct_enc, prof, pkt, arena);
+                                if (!hop1.send_frames(n_mtu)) continue;
+
+                                auto tr0 = std::chrono::high_resolution_clock::now();
+                                HyprDct3dHeader hk{};
+                                hypr_dct3d_unpack_bands(pkt, y_tmp, hk);
+                                for (size_t i = 0; i < m_dim; ++i) y_sum[i] += y_tmp[i];
+                                mu_sum += hk.mu;
+                                auto tr1 = std::chrono::high_resolution_clock::now();
+                                relay_cpu_us += std::chrono::duration<double, std::micro>(tr1 - tr0).count();
+                                ++got;
+                            }
+                            if (got == 0) continue;
+
+                            auto tr0 = std::chrono::high_resolution_clock::now();
+                            hypr_dct3d_pack_bands(y_sum, mu_sum, prof, pkt);
+                            auto tr1 = std::chrono::high_resolution_clock::now();
+                            relay_cpu_us += std::chrono::duration<double, std::micro>(tr1 - tr0).count();
+
+                            relay_bytes += p_len;
+                            if (!hop2.send_frames(n_mtu)) continue;
+
+                            double viol = 0.0;
+                            hypr_dct3d_decode_field(pkt, dct_dec, solver_v6, dbuf, viol, arena);
+                            add_chunk(fused_rec, cx, cy, cz, dbuf);
+                            rx_cnt += got;
                         }
                     }
                 }
@@ -739,8 +1059,10 @@ void run_multidrone_plume_mesh_benchmark(
                 (proto == 0) ? "Argonne SZ3 (S&F, REL=1e-2)" :
                 (proto == 1) ? "LLNL ZFP 0.5bpv (256B S&F)" :
                 (proto == 2) ? "LLNL ZFP 0.5bpv (Relay Dec+Enc)" :
-                (proto == 3) ? "HYPR 256B (1-MTU Homomorphic)" :
-                               "HYPR 512B (2-MTU Homomorphic)";
+                (proto == 3) ? "HYPR SRHT 256B (1-MTU Homom.)" :
+                (proto == 4) ? "HYPR SRHT 512B (2-MTU Homom.)" :
+                (proto == 5) ? "HYPR-DCT3D+v6 256B (1-MTU Hom.)" :
+                               "HYPR-DCT3D+v6 512B (2-MTU Hom.)";
 
             std::string ll = std::to_string(static_cast<int>(std::lround(loss_p * 100.0))) + "%";
             std::cout << std::left  << std::setw(7)  << ll
@@ -765,23 +1087,28 @@ int main() {
     nn::MemoryArena arena(32 * 1024 * 1024, 64);
     nn::UnrolledWeights weights = load_sdrbench_weights();
     nn::ConstrainedSolver solver(weights);
+    nn::UnrolledWeights weights_v6 = load_sdrbench_v6_weights();
+    nn::ConstrainedSolver solver_v6(weights_v6);
 
     std::cout << "  [Third-Party Libs] LLNL ZFP v" << ZFP_VERSION_STRING
               << " (https://github.com/LLNL/zfp) | Argonne SZ3 v" << SZ3_VER
               << " (https://github.com/szcompressor/SZ3)\n";
-    std::cout << "  [HYPR Neural Dec ] CNNW v" << weights.version()
+    std::cout << "  [HYPR SRHT Dec   ] CNNW v" << weights.version()
               << " (3D Conv3D 3x3x3 + Hilbert3D + Range-Nullspace ADMM | trained on Uf48/Vf48/QCLOUDf48 ONLY)\n";
+    std::cout << "  [HYPR DCT3D Dec  ] CNNW v" << weights_v6.version()
+              << " (IC=" << weights_v6.in_channels()
+              << " Physics-Conditioned [v,u,x_range,|grad|] + 3D-DCT-II AVX2 + Exact DC=0 | trained on Uf48/Vf48/QCLOUDf48 ONLY)\n";
 
     SDRBenchPack pack = load_sdrbench_pack("benchmarks/06_sdrbench_third_party/sdrbench_isabel_heldout.bin");
 
     evaluate_heldout_field("TCf48 (3D Atmospheric Temperature, 16x16^3 Stratified Blocks)",
-                           pack.tc_blocks, pack.n_tc, pack.range_tc, solver, arena);
+                           pack.tc_blocks, pack.n_tc, pack.range_tc, solver, solver_v6, arena);
     evaluate_heldout_field("QVAPORf48 (3D Water Vapor / Moisture Plume, 16x16^3 Stratified Blocks)",
-                           pack.qv_blocks, pack.n_qv, pack.range_qv, solver, arena);
+                           pack.qv_blocks, pack.n_qv, pack.range_qv, solver, solver_v6, arena);
     evaluate_heldout_field("CLOUDf48 (3D Turbulent Cloud Density, 16x16^3 Stratified Blocks)",
-                           pack.cl_blocks, pack.n_cl, pack.range_cl, solver, arena);
+                           pack.cl_blocks, pack.n_cl, pack.range_cl, solver, solver_v6, arena);
 
-    run_multidrone_plume_mesh_benchmark(pack, solver, arena);
+    run_multidrone_plume_mesh_benchmark(pack, solver, solver_v6, arena);
 
     if (arena.used() != 0) {
         std::cerr << "[FAIL] MemoryArena leak detected: " << arena.used() << " B\n";
