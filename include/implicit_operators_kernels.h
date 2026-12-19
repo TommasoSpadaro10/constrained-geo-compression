@@ -114,6 +114,8 @@ void dct3d_16_forward_avx2(const float* in, float* out, float* scratch);
 void dct3d_16_inverse_avx2(const float* in, float* out, float* scratch);
 void dct3d_16_subsampled_forward_avx2(const float* in_3d, float* y_out, const uint16_t* mode_indices, size_t m, float* scratch);
 void dct3d_16_subsampled_adjoint_avx2(const float* y_in, float* out_3d, const uint16_t* mode_indices, size_t m, float* scratch);
+void dct3d_16_nullspace_compose_scalar(const float* x_range, const float* f_y, float* x_out, const uint16_t* mode_indices, size_t m, float* scratch);
+void dct3d_16_nullspace_compose_avx2(const float* x_range, const float* f_y, float* x_out, const uint16_t* mode_indices, size_t m, float* scratch);
 
 #ifdef __cplusplus
 }

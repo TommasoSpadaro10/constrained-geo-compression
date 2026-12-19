@@ -2549,6 +2549,18 @@ static void test_dct3d_and_cnnw_v6() {
     for (size_t i = 0; i < 4096; ++i) max_diff_inv = std::max(max_diff_inv, std::abs(x[i] - x_rec[i]));
     check_true(max_diff_inv < 1e-5f, "dct3d_16_inverse_avx2(dct3d_16_forward_avx2(x)) == x exact orthonormality");
 
+    {
+        uint16_t order[4096];
+        dct3d_16_get_mode_order(order);
+        std::vector<float> fy(4096), out_sc(4096), out_avx(4096), scr8k(8192);
+        for (float& v : fy) v = dist(rng);
+        dct3d_16_nullspace_compose_scalar(x.data(), fy.data(), out_sc.data(), order, 289u, scr8k.data());
+        dct3d_16_nullspace_compose_avx2(x.data(), fy.data(), out_avx.data(), order, 289u, scr8k.data());
+        float max_diff_ns = 0.0f;
+        for (size_t i = 0; i < 4096; ++i) max_diff_ns = std::max(max_diff_ns, std::abs(out_sc[i] - out_avx[i]));
+        check_true(max_diff_ns < 1e-4f, "dct3d_16_nullspace_compose_avx2 matches scalar reference");
+    }
+
     /* DCT3DOperator + CNNW v6 (IC=4 physics-conditioned [v, u, x_range, |grad(x_range)|]) */
     constexpr size_t M = 288;
     nn::DCT3DOperator dct_op(M, 1u);

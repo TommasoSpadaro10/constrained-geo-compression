@@ -566,6 +566,20 @@ public:
         adjoint(y, x_range, arena);
     }
 
+    void compose_range_nullspace(
+        std::span<const float> x_range,
+        std::span<const float> f_y,
+        std::span<float> x_out,
+        MemoryArena& arena) const override
+    {
+        if (x_range.size() != 4096u || f_y.size() != 4096u || x_out.size() != 4096u) {
+            throw std::invalid_argument("DCT3DOperator::compose_range_nullspace dimension mismatch.");
+        }
+        ArenaScope scope(arena);
+        float* scratch = arena.allocate<float>(8192u, 64);
+        dct3d_16_nullspace_compose_avx2(x_range.data(), f_y.data(), x_out.data(), modes_.data(), m_, scratch);
+    }
+
 private:
     size_t m_{0};
     size_t mode_offset_{1};

@@ -1463,17 +1463,24 @@ static void conv3d_forward_impl_avx2(
     const size_t vol_stride = depth * height * width;
     const size_t oc_blocks  = out_channels / 4;
     const __m256 v_zero     = _mm256_setzero_ps();
+    const __m256i idx_rshift1 = _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6);
+    const __m256i idx_lshift1 = _mm256_setr_epi32(1, 2, 3, 4, 5, 6, 7, 7);
 
 #ifdef _OPENMP
-    const int nt = (g_hw_cfg.omp_threads_conv2d > 0) ? g_hw_cfg.omp_threads_conv2d : omp_get_max_threads();
+    const int nt_raw = (g_hw_cfg.omp_threads_conv2d > 0) ? g_hw_cfg.omp_threads_conv2d : omp_get_max_threads();
+    const int nt = (vol_stride <= 4096u && nt_raw > 4) ? 4 : nt_raw;
     const size_t total_work = out_channels * in_channels * 27u * vol_stride;
+    const size_t min_work = (vol_stride <= 4096u && g_hw_cfg.omp_min_work_conv2d < 1048576u)
+        ? 1048576u
+        : g_hw_cfg.omp_min_work_conv2d;
+    const int use_omp = (!omp_in_parallel() && nt > 1 && total_work >= min_work);
 #endif
 
-    /* 1. 4-OC Register-Tiled 3x3x3 Fast Path (zero register spill for W=16 submaps!) */
+    /* 1. 4-OC Register-Tiled 3x3x3 Fast Path (zero register spill & zero store-forwarding stalls for W=16!) */
     if (oc_blocks > 0) {
 #ifdef _OPENMP
         #pragma omp parallel for collapse(2) schedule(static) num_threads(nt) \
-            if(nt > 1 && total_work >= g_hw_cfg.omp_min_work_conv2d && (oc_blocks * depth) >= 4)
+            if(use_omp && (oc_blocks * depth) >= 4)
 #endif
         for (size_t ocb = 0; ocb < oc_blocks; ++ocb) {
             for (size_t z = 0; z < depth; ++z) {
@@ -1516,15 +1523,13 @@ static void conv3d_forward_impl_avx2(
                                 for (size_t kh = kh_start; kh < kh_end; ++kh) {
                                     const size_t iy = y + kh - 1u;
                                     const float* restrict src_row = in_ch + (iz * height + iy) * 16u;
-                                    _mm256_storeu_ps(pad_row + 1, _mm256_loadu_ps(src_row));
-                                    _mm256_storeu_ps(pad_row + 9, _mm256_loadu_ps(src_row + 8));
 
-                                    const __m256 v0_lo = _mm256_loadu_ps(pad_row + 0);
-                                    const __m256 v1_lo = _mm256_loadu_ps(pad_row + 1);
-                                    const __m256 v2_lo = _mm256_loadu_ps(pad_row + 2);
-                                    const __m256 v0_hi = _mm256_loadu_ps(pad_row + 8);
-                                    const __m256 v1_hi = _mm256_loadu_ps(pad_row + 9);
-                                    const __m256 v2_hi = _mm256_loadu_ps(pad_row + 10);
+                                    const __m256 v1_lo = _mm256_loadu_ps(src_row);
+                                    const __m256 v1_hi = _mm256_loadu_ps(src_row + 8);
+                                    const __m256 v2_lo = _mm256_loadu_ps(src_row + 1);
+                                    const __m256 v0_hi = _mm256_loadu_ps(src_row + 7);
+                                    const __m256 v0_lo = _mm256_blend_ps(_mm256_permutevar8x32_ps(v1_lo, idx_rshift1), v_zero, 0x01);
+                                    const __m256 v2_hi = _mm256_blend_ps(_mm256_permutevar8x32_ps(v1_hi, idx_lshift1), v_zero, 0x80);
 
                                     const size_t koff = (kd * 3u + kh) * 3u;
                                     __m256 wk;
@@ -1648,7 +1653,7 @@ static void conv3d_forward_impl_avx2(
         const float b_val = bias ? bias[oc] : 0.0f;
 #ifdef _OPENMP
         #pragma omp parallel for schedule(static) num_threads(nt) \
-            if(nt > 1 && (in_channels * 27u * vol_stride) >= g_hw_cfg.omp_min_work_conv2d && depth >= 4)
+            if(!omp_in_parallel() && nt > 1 && (in_channels * 27u * vol_stride) >= min_work && depth >= 4)
 #endif
         for (size_t z = 0; z < depth; ++z) {
             const size_t kd_start = (z == 0) ? 1u : 0u;
@@ -1661,6 +1666,40 @@ static void conv3d_forward_impl_avx2(
                 const size_t kh_start = (y == 0) ? 1u : 0u;
                 const size_t kh_end   = (y + 1 == height) ? 2u : 3u;
                 float* restrict out_row = output + oc * vol_stride + (z * height + y) * width;
+
+                if (width == 16) {
+                    __m256 acc_lo = _mm256_set1_ps(b_val);
+                    __m256 acc_hi = acc_lo;
+                    for (size_t ic = 0; ic < in_channels; ++ic) {
+                        const float* restrict in_ch = input + ic * vol_stride;
+                        const float* restrict w_ic  = weights + (oc * in_channels + ic) * 27u;
+                        for (size_t kd = kd_start; kd < kd_end; ++kd) {
+                            const size_t iz = z + kd - 1u;
+                            for (size_t kh = kh_start; kh < kh_end; ++kh) {
+                                const size_t iy = y + kh - 1u;
+                                const float* restrict src_row = in_ch + (iz * height + iy) * 16u;
+                                const __m256 v1_lo = _mm256_loadu_ps(src_row);
+                                const __m256 v1_hi = _mm256_loadu_ps(src_row + 8);
+                                const __m256 v2_lo = _mm256_loadu_ps(src_row + 1);
+                                const __m256 v0_hi = _mm256_loadu_ps(src_row + 7);
+                                const __m256 v0_lo = _mm256_blend_ps(_mm256_permutevar8x32_ps(v1_lo, idx_rshift1), v_zero, 0x01);
+                                const __m256 v2_hi = _mm256_blend_ps(_mm256_permutevar8x32_ps(v1_hi, idx_lshift1), v_zero, 0x80);
+                                const size_t koff = (kd * 3u + kh) * 3u;
+                                __m256 wk;
+                                wk = _mm256_set1_ps(w_ic[koff + 0]); acc_lo = _mm256_fmadd_ps(wk, v0_lo, acc_lo); acc_hi = _mm256_fmadd_ps(wk, v0_hi, acc_hi);
+                                wk = _mm256_set1_ps(w_ic[koff + 1]); acc_lo = _mm256_fmadd_ps(wk, v1_lo, acc_lo); acc_hi = _mm256_fmadd_ps(wk, v1_hi, acc_hi);
+                                wk = _mm256_set1_ps(w_ic[koff + 2]); acc_lo = _mm256_fmadd_ps(wk, v2_lo, acc_lo); acc_hi = _mm256_fmadd_ps(wk, v2_hi, acc_hi);
+                            }
+                        }
+                    }
+                    if (fuse_relu) {
+                        acc_lo = _mm256_max_ps(acc_lo, v_zero);
+                        acc_hi = _mm256_max_ps(acc_hi, v_zero);
+                    }
+                    _mm256_storeu_ps(out_row, acc_lo);
+                    _mm256_storeu_ps(out_row + 8, acc_hi);
+                    continue;
+                }
 
                 size_t x = 0;
                 for (; x + 8 <= width; x += 8) {

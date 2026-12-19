@@ -394,7 +394,11 @@ void ConstrainedSolver::solve(
     auto x_nn    = arena.allocate_span<float>(n, 64);
     auto delta   = arena.allocate_span<float>(n, 64);
 
-    op.pinv(y, x_range, arena);
+    if (cfg.precomputed_x_range != nullptr) {
+        std::memcpy(x_range.data(), cfg.precomputed_x_range, n * sizeof(float));
+    } else {
+        op.pinv(y, x_range, arena);
+    }
     std::memcpy(x_cur.data(), x_range.data(), n * sizeof(float));
 
     const size_t IC = weights_.in_channels();

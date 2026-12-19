@@ -851,18 +851,13 @@ void dct3d_16_inverse_scalar(const float* in, float* out, float* scratch) {
     dct3d_16_exec_scalar(in, out, scratch, g_dct16_inv);
 }
 
-#ifdef __AVX2__
-static inline float dct_hsum256_ps(__m256 v) {
-    __m128 lo = _mm256_castps256_ps128(v);
-    __m128 hi = _mm256_extractf128_ps(v, 1);
-    __m128 s  = _mm_add_ps(lo, hi);
-    s = _mm_hadd_ps(s, s);
-    s = _mm_hadd_ps(s, s);
-    return _mm_cvtss_f32(s);
-}
-#endif
-
-static void dct3d_16_exec_avx2(const float* in, float* out, float* scratch, const float M[16][16]) {
+static void dct3d_16_exec_avx2(
+    const float* in,
+    float* out,
+    float* scratch,
+    const float M[16][16],
+    const float MT[16][16])
+{
 #ifdef __AVX2__
     /* Stage 1: Z axis -> scratch (4 kz rows tiled x 2 YMM vectors = 8 YMM accumulators) */
     for (size_t y = 0; y < 16; ++y) {
@@ -920,32 +915,43 @@ static void dct3d_16_exec_avx2(const float* in, float* out, float* scratch, cons
             _mm256_storeu_ps(slab_out + (ky + 3) * 16 + 8, a3_hi);
         }
     }
-    /* Stage 3: X axis in-place per 16-float row */
-    for (size_t row = 0; row < 256; ++row) {
-        float* ptr = out + row * 16;
-        __m256 r_lo = _mm256_loadu_ps(ptr);
-        __m256 r_hi = _mm256_loadu_ps(ptr + 8);
-        float tmp_row[16];
-        for (size_t kx = 0; kx < 16; ++kx) {
-            __m256 p = _mm256_fmadd_ps(_mm256_loadu_ps(M[kx]), r_lo, _mm256_mul_ps(_mm256_loadu_ps(M[kx] + 8), r_hi));
-            tmp_row[kx] = dct_hsum256_ps(p);
+    /* Stage 3: X axis in-place (4 rows tiled x 2 YMM vectors via MT[x][kx] = M[kx][x], zero vhaddps / zero stack stalls!) */
+    for (size_t row = 0; row < 256; row += 4) {
+        float* p0 = out + (row + 0) * 16;
+        float* p1 = out + (row + 1) * 16;
+        float* p2 = out + (row + 2) * 16;
+        float* p3 = out + (row + 3) * 16;
+        __m256 a0_lo = _mm256_setzero_ps(), a0_hi = _mm256_setzero_ps();
+        __m256 a1_lo = _mm256_setzero_ps(), a1_hi = _mm256_setzero_ps();
+        __m256 a2_lo = _mm256_setzero_ps(), a2_hi = _mm256_setzero_ps();
+        __m256 a3_lo = _mm256_setzero_ps(), a3_hi = _mm256_setzero_ps();
+        for (size_t x = 0; x < 16; ++x) {
+            __m256 m_lo = _mm256_loadu_ps(MT[x]);
+            __m256 m_hi = _mm256_loadu_ps(MT[x] + 8);
+            __m256 v0 = _mm256_set1_ps(p0[x]); a0_lo = _mm256_fmadd_ps(v0, m_lo, a0_lo); a0_hi = _mm256_fmadd_ps(v0, m_hi, a0_hi);
+            __m256 v1 = _mm256_set1_ps(p1[x]); a1_lo = _mm256_fmadd_ps(v1, m_lo, a1_lo); a1_hi = _mm256_fmadd_ps(v1, m_hi, a1_hi);
+            __m256 v2 = _mm256_set1_ps(p2[x]); a2_lo = _mm256_fmadd_ps(v2, m_lo, a2_lo); a2_hi = _mm256_fmadd_ps(v2, m_hi, a2_hi);
+            __m256 v3 = _mm256_set1_ps(p3[x]); a3_lo = _mm256_fmadd_ps(v3, m_lo, a3_lo); a3_hi = _mm256_fmadd_ps(v3, m_hi, a3_hi);
         }
-        _mm256_storeu_ps(ptr, _mm256_loadu_ps(tmp_row));
-        _mm256_storeu_ps(ptr + 8, _mm256_loadu_ps(tmp_row + 8));
+        _mm256_storeu_ps(p0, a0_lo); _mm256_storeu_ps(p0 + 8, a0_hi);
+        _mm256_storeu_ps(p1, a1_lo); _mm256_storeu_ps(p1 + 8, a1_hi);
+        _mm256_storeu_ps(p2, a2_lo); _mm256_storeu_ps(p2 + 8, a2_hi);
+        _mm256_storeu_ps(p3, a3_lo); _mm256_storeu_ps(p3 + 8, a3_hi);
     }
 #else
+    (void)MT;
     dct3d_16_exec_scalar(in, out, scratch, M);
 #endif
 }
 
 void dct3d_16_forward_avx2(const float* in, float* out, float* scratch) {
     init_dct16_tables();
-    dct3d_16_exec_avx2(in, out, scratch, g_dct16_fwd);
+    dct3d_16_exec_avx2(in, out, scratch, g_dct16_fwd, g_dct16_inv);
 }
 
 void dct3d_16_inverse_avx2(const float* in, float* out, float* scratch) {
     init_dct16_tables();
-    dct3d_16_exec_avx2(in, out, scratch, g_dct16_inv);
+    dct3d_16_exec_avx2(in, out, scratch, g_dct16_inv, g_dct16_fwd);
 }
 
 void dct3d_16_subsampled_forward_avx2(
@@ -979,4 +985,54 @@ void dct3d_16_subsampled_adjoint_avx2(
         spec[mode_indices[i]] = y_in[i];
     }
     dct3d_16_inverse_avx2(spec, out_3d, tmp);
+}
+
+void dct3d_16_nullspace_compose_scalar(
+    const float* x_range,
+    const float* f_y,
+    float* x_out,
+    const uint16_t* mode_indices,
+    size_t m,
+    float* scratch)
+{
+    float* spec = scratch;
+    float* tmp  = scratch + 4096;
+    dct3d_16_forward_scalar(f_y, spec, tmp);
+    for (size_t i = 0; i < m; ++i) {
+        spec[mode_indices[i]] = 0.0f;
+    }
+    dct3d_16_inverse_scalar(spec, x_out, tmp);
+    for (size_t i = 0; i < 4096u; ++i) {
+        x_out[i] += x_range[i];
+    }
+}
+
+void dct3d_16_nullspace_compose_avx2(
+    const float* x_range,
+    const float* f_y,
+    float* x_out,
+    const uint16_t* mode_indices,
+    size_t m,
+    float* scratch)
+{
+#ifdef __AVX2__
+    float* spec = scratch;
+    float* tmp  = scratch + 4096;
+    dct3d_16_forward_avx2(f_y, spec, tmp);
+    for (size_t i = 0; i < m; ++i) {
+        spec[mode_indices[i]] = 0.0f;
+    }
+    dct3d_16_inverse_avx2(spec, x_out, tmp);
+    size_t i = 0;
+    for (; i + 8 <= 4096u; i += 8) {
+        __m256 vo = _mm256_loadu_ps(x_out + i);
+        __m256 vr = _mm256_loadu_ps(x_range + i);
+        _mm256_storeu_ps(x_out + i, _mm256_add_ps(vo, vr));
+    }
+    for (; i < 4096u; ++i) {
+        x_out[i] += x_range[i];
+    }
+#else
+    dct3d_16_nullspace_compose_scalar(x_range, f_y, x_out, mode_indices, m, scratch);
+#endif
 }

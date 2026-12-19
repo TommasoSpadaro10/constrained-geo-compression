@@ -80,6 +80,9 @@ def main() -> None:
     p.add_argument("--models-dir", type=Path, default=root / "models")
     p.add_argument("--epochs", type=int, default=35)
     p.add_argument("--lr", type=float, default=2.5e-3)
+    p.add_argument("--num-steps", type=int, default=3)
+    p.add_argument("--hidden-channels", type=int, default=16)
+    p.add_argument("--out-name", type=str, default="unrolled_3d_sdrbench_dct_v6.bin")
     args = p.parse_args()
 
     rng = np.random.default_rng(20261219)
@@ -119,7 +122,12 @@ def main() -> None:
         [(1, 128, 16), (129, 384, 8), (513, 704, 4)], # 1024 B exact (M=1216)
     ]
 
-    model = ADMMUnrolledNet3D(num_steps=3, hidden_channels=16, kernel_size=3, in_channels=4)
+    model = ADMMUnrolledNet3D(
+        num_steps=args.num_steps,
+        hidden_channels=args.hidden_channels,
+        kernel_size=3,
+        in_channels=4,
+    )
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs), eta_min=args.lr * 0.04)
 
@@ -142,6 +150,17 @@ def main() -> None:
         x_range = idct3d_torch(spec_r.view(B, 16, 16, 16), C)  # (B, 16, 16, 16)
         x_range_5d = x_range.unsqueeze(1)
         grad_5d = compute_grad3d_mag_torch(x_range_5d)
+
+        if args.num_steps == 1:
+            u0 = torch.zeros_like(x_range_5d)
+            inp = torch.cat([x_range_5d, u0, x_range_5d, grad_5d], dim=1)
+            x_nn = x_range + model.blocks[0](inp).squeeze(1)
+            spec_nn = dct3d_torch(x_nn, C).reshape(B, 4096)
+            spec_proj = spec_nn.clone()
+            spec_proj[:, sel_idx] = y_q
+            spec_proj[:, mode_order_t[0]] = 0.0
+            x = idct3d_torch(spec_proj.view(B, 16, 16, 16), C)
+            return x, x_range
 
         z = torch.clamp(x_range, -1.25, 1.25)
         u = torch.zeros_like(x_range)
@@ -212,7 +231,7 @@ def main() -> None:
             )
 
     model.load_state_dict(best_state)
-    out_bin = args.models_dir / "unrolled_3d_sdrbench_dct_v6.bin"
+    out_bin = args.models_dir / args.out_name
     export_weights_to_bin(model, str(out_bin))
     parity = verify_c_avx2_network_parity(model, str(out_bin), 16)
     print(f"[train] Exported {out_bin} ({out_bin.stat().st_size} B) in {time.perf_counter()-t0:.1f}s | C-AVX2 CNNW v6 Parity={parity:.2e}")

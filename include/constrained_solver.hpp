@@ -92,8 +92,55 @@ inline void admm_z_u_update_avx2(
     }
 }
 
-/* Central-difference 3D Euclidean gradient magnitude ||grad(vol)||_2 (zero heap allocation) */
+/* Central-difference 3D Euclidean gradient magnitude ||grad(vol)||_2 (zero heap allocation, AVX2 + scalar tail) */
 inline void compute_grad3d_mag(const float* vol, float* grad_out, size_t D, size_t H, size_t W) noexcept {
+#ifdef __AVX2__
+    if (W == 16u) {
+        const __m256 v_half = _mm256_set1_ps(0.5f);
+        const __m256 v_eps  = _mm256_set1_ps(1e-12f);
+        const __m256i idx_xm_lo = _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6);
+        const __m256i idx_xp_hi = _mm256_setr_epi32(1, 2, 3, 4, 5, 6, 7, 7);
+        for (size_t z = 0; z < D; ++z) {
+            const size_t zm = (z > 0) ? (z - 1) : 0;
+            const size_t zp = (z + 1 < D) ? (z + 1) : (D - 1);
+            for (size_t y = 0; y < H; ++y) {
+                const size_t ym = (y > 0) ? (y - 1) : 0;
+                const size_t yp = (y + 1 < H) ? (y + 1) : (H - 1);
+                const float* row_c  = vol + (z * H + y) * 16u;
+                const float* row_yp = vol + (z * H + yp) * 16u;
+                const float* row_ym = vol + (z * H + ym) * 16u;
+                const float* row_zp = vol + (zp * H + y) * 16u;
+                const float* row_zm = vol + (zm * H + y) * 16u;
+                float* dst          = grad_out + (z * H + y) * 16u;
+
+                const __m256 c_lo  = _mm256_loadu_ps(row_c);
+                const __m256 c_hi  = _mm256_loadu_ps(row_c + 8);
+                const __m256 xp_lo = _mm256_loadu_ps(row_c + 1);
+                const __m256 xm_lo = _mm256_permutevar8x32_ps(c_lo, idx_xm_lo);
+                const __m256 xm_hi = _mm256_loadu_ps(row_c + 7);
+                const __m256 xp_hi = _mm256_permutevar8x32_ps(c_hi, idx_xp_hi);
+
+                const __m256 gx_lo = _mm256_mul_ps(v_half, _mm256_sub_ps(xp_lo, xm_lo));
+                const __m256 gx_hi = _mm256_mul_ps(v_half, _mm256_sub_ps(xp_hi, xm_hi));
+                const __m256 gy_lo = _mm256_mul_ps(v_half, _mm256_sub_ps(_mm256_loadu_ps(row_yp),     _mm256_loadu_ps(row_ym)));
+                const __m256 gy_hi = _mm256_mul_ps(v_half, _mm256_sub_ps(_mm256_loadu_ps(row_yp + 8), _mm256_loadu_ps(row_ym + 8)));
+                const __m256 gz_lo = _mm256_mul_ps(v_half, _mm256_sub_ps(_mm256_loadu_ps(row_zp),     _mm256_loadu_ps(row_zm)));
+                const __m256 gz_hi = _mm256_mul_ps(v_half, _mm256_sub_ps(_mm256_loadu_ps(row_zp + 8), _mm256_loadu_ps(row_zm + 8)));
+
+                __m256 s_lo = _mm256_fmadd_ps(gx_lo, gx_lo, v_eps);
+                s_lo = _mm256_fmadd_ps(gy_lo, gy_lo, s_lo);
+                s_lo = _mm256_fmadd_ps(gz_lo, gz_lo, s_lo);
+                __m256 s_hi = _mm256_fmadd_ps(gx_hi, gx_hi, v_eps);
+                s_hi = _mm256_fmadd_ps(gy_hi, gy_hi, s_hi);
+                s_hi = _mm256_fmadd_ps(gz_hi, gz_hi, s_hi);
+
+                _mm256_storeu_ps(dst,     _mm256_sqrt_ps(s_lo));
+                _mm256_storeu_ps(dst + 8, _mm256_sqrt_ps(s_hi));
+            }
+        }
+        return;
+    }
+#endif
     for (size_t z = 0; z < D; ++z) {
         const size_t zm = (z > 0) ? (z - 1) : 0;
         const size_t zp = (z + 1 < D) ? (z + 1) : (D - 1);
@@ -214,6 +261,8 @@ struct ConstrainedSolverConfig {
     size_t   spatial_height{0};
     size_t   spatial_width{0};
     uint32_t hilbert_bits{0};
+    // Optional precomputed normalized x_range = A^+ y (avoids redundant pinv when caller already computed it)
+    const float* precomputed_x_range{nullptr};
 };
 
 class ConstrainedSolver {
@@ -259,7 +308,11 @@ public:
         auto x_nn    = arena.allocate_span<float>(n, 64);
         auto delta   = arena.allocate_span<float>(n, 64);
 
-        op.pinv(y, x_range, arena);
+        if (cfg.precomputed_x_range != nullptr) {
+            std::memcpy(x_range.data(), cfg.precomputed_x_range, n * sizeof(float));
+        } else {
+            op.pinv(y, x_range, arena);
+        }
         std::memcpy(x_cur.data(), x_range.data(), n * sizeof(float));
 
         const size_t H = weights_.hidden_channels();
