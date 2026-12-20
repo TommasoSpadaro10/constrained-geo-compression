@@ -83,10 +83,13 @@ def main() -> None:
     p.add_argument("--num-steps", type=int, default=3)
     p.add_argument("--hidden-channels", type=int, default=16)
     p.add_argument("--out-name", type=str, default="unrolled_3d_sdrbench_dct_v6.bin")
+    p.add_argument("--seed", type=int, default=20261219)
+    p.add_argument("--grad-loss-weight", type=float, default=0.08)
+    p.add_argument("--batch-size", type=int, default=32)
     args = p.parse_args()
 
-    rng = np.random.default_rng(20261219)
-    torch.manual_seed(20261219)
+    rng = np.random.default_rng(args.seed)
+    torch.manual_seed(args.seed)
 
     print("[dct-v6] Loading TRAINING fields ONLY (Uf48, Vf48, QCLOUDf48) ...")
     u_vol, u_rng = load_isabel_field(args.data_dir / "Uf48.bin.f32")
@@ -184,7 +187,7 @@ def main() -> None:
 
     best_gain = -1e9
     best_state = copy.deepcopy(model.state_dict())
-    batch_size = 32
+    batch_size = args.batch_size
 
     print(
         f"[train] Training CNNW v6 (IC=4: [v, u, x_range, |grad|], 3D-DCT-II Range-Nullspace ADMM) "
@@ -206,7 +209,7 @@ def main() -> None:
             gx = torch.mean(torch.abs((xh[:, :, :, 1:] - xh[:, :, :, :-1]) - (xb[:, :, :, 1:] - xb[:, :, :, :-1])))
             gy = torch.mean(torch.abs((xh[:, :, 1:, :] - xh[:, :, :-1, :]) - (xb[:, :, 1:, :] - xb[:, :, :-1, :])))
             gz = torch.mean(torch.abs((xh[:, 1:, :, :] - xh[:, :-1, :, :]) - (xb[:, 1:, :, :] - xb[:, :-1, :, :])))
-            loss = mse + 0.08 * (gx + gy + gz)
+            loss = mse + args.grad_loss_weight * (gx + gy + gz)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()

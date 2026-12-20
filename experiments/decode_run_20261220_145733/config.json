@@ -1,0 +1,10 @@
+{
+  "experiments": [
+    {"label": "h4_s1_ref",   "num_steps": 1, "hidden_channels": 4,  "epochs": 40, "lr": 0.004},
+    {"label": "h8_s1_ref",   "num_steps": 1, "hidden_channels": 8,  "epochs": 40, "lr": 0.0035},
+    {"label": "h16_s1",      "num_steps": 1, "hidden_channels": 16, "epochs": 40, "lr": 0.003},
+    {"label": "h8_s2",       "num_steps": 2, "hidden_channels": 8,  "epochs": 40, "lr": 0.003},
+    {"label": "h4_s1_long",  "num_steps": 1, "hidden_channels": 4,  "epochs": 120, "lr": 0.004},
+    {"label": "h6_s1_gl02",  "num_steps": 1, "hidden_channels": 6,  "epochs": 60, "lr": 0.0035, "grad_loss_weight": 0.2}
+  ]
+}

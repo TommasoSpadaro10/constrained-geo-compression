@@ -1,0 +1,11 @@
+[dct-v6] Loading TRAINING fields ONLY (Uf48, Vf48, QCLOUDf48) ...
+[train] Training CNNW v6 (IC=4: [v, u, x_range, |grad|], 3D-DCT-II Range-Nullspace ADMM) on 1376 submaps (val=160, epochs=40) ...
+  Epoch  5/40 | 256B(64x): 36.35->36.64 dB (+0.28) | 512B(32x): 39.55->40.00 dB (+0.45)
+  Epoch 10/40 | 256B(64x): 36.35->36.67 dB (+0.32) | 512B(32x): 39.55->40.16 dB (+0.61)
+  Epoch 15/40 | 256B(64x): 36.35->36.74 dB (+0.39) | 512B(32x): 39.55->40.22 dB (+0.67)
+  Epoch 20/40 | 256B(64x): 36.35->36.77 dB (+0.42) | 512B(32x): 39.55->40.28 dB (+0.73)
+  Epoch 25/40 | 256B(64x): 36.35->36.76 dB (+0.40) | 512B(32x): 39.55->40.28 dB (+0.73)
+  Epoch 30/40 | 256B(64x): 36.35->36.77 dB (+0.42) | 512B(32x): 39.55->40.28 dB (+0.73)
+  Epoch 35/40 | 256B(64x): 36.35->36.79 dB (+0.44) | 512B(32x): 39.55->40.31 dB (+0.76)
+  Epoch 40/40 | 256B(64x): 36.35->36.78 dB (+0.42) | 512B(32x): 39.55->40.28 dB (+0.74)
+[train] Exported /data/projects/neural_network/models/experiments/h8_s1_ref.bin (11320 B) in 102.1s | C-AVX2 CNNW v6 Parity=2.09e-07

@@ -12,10 +12,12 @@
     .\remote.ps1 train   # Sync -> remote PyTorch C-AVX2 training -> fetch models/*.bin
     .\remote.ps1 pull    # Pull latest committed changes from server/main
     .\remote.ps1 publish # Sync -> Build -> CTest -> Commit -> Push GitHub -> Align server
+    .\remote.ps1 decode-data                     # Build held-out decode-eval dataset + reference dump on server, fetch locally
+    .\remote.ps1 decode-exp -Message "label1,label2"  # Run decode experiments (all if empty), fetch experiments/decode_run_*
 #>
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("sync", "build", "test", "bench", "demo", "train", "pull", "status", "publish")]
+    [ValidateSet("sync", "build", "test", "bench", "demo", "train", "pull", "status", "publish", "decode-data", "decode-exp")]
     [string]$Action = "test",
 
     [string]$Message = "",
@@ -147,7 +149,47 @@ python3 python/train_unrolled.py
             Pop-Location
         }
     }
-    "publish" {
+    "decode-data" {
+        Invoke-SyncToServer
+        Write-Host "[remote] Building fixed decode-eval dataset + reference results dump ..." -ForegroundColor Cyan
+        Invoke-RemoteBash @"
+cd $RemoteDir
+cmake -B build > /dev/null
+cmake --build build -j2 --target bench_decode_variant
+python3 python/make_decode_dataset.py
+mkdir -p datasets/decode_eval/reference
+./build/bench_decode_variant --weights models/unrolled_3d_sdrbench_dct_v6_fast_h4.bin --label v6_h4_ref --csv datasets/decode_eval/reference/baseline_results.csv --dump-dir datasets/decode_eval/reference
+"@
+        Write-Host "[remote] Fetching datasets/decode_eval ..." -ForegroundColor Cyan
+        Push-Location $RepoRoot
+        try {
+            $tmp = Join-Path $env:TEMP ("cgc_decode_" + [guid]::NewGuid().ToString("N") + ".tgz")
+            try {
+                cmd /c "ssh -n -o BatchMode=yes $RemoteHost ""cd '$RemoteDir' && tar -czf - datasets/decode_eval"" > ""$tmp"""
+                if ($LASTEXITCODE -ne 0) { throw "SSH dataset fetch failed with exit code $LASTEXITCODE" }
+                & $TarExe -xzf $tmp
+            } finally { if (Test-Path $tmp) { Remove-Item -Force $tmp } }
+        } finally { Pop-Location }
+    }
+    "decode-exp" {
+        Invoke-SyncToServer
+        $only = if ([string]::IsNullOrWhiteSpace($Message)) { "" } else { "--only $Message" }
+        Write-Host "[remote] Running decode experiments on $RemoteHost (-j2 build) ..." -ForegroundColor Cyan
+        Invoke-RemoteBash @"
+cd $RemoteDir
+python3 -u python/run_decode_experiments.py $only
+"@
+        Write-Host "[remote] Fetching experiments/ ..." -ForegroundColor Cyan
+        Push-Location $RepoRoot
+        try {
+            $tmp = Join-Path $env:TEMP ("cgc_exp_" + [guid]::NewGuid().ToString("N") + ".tgz")
+            try {
+                cmd /c "ssh -n -o BatchMode=yes $RemoteHost ""cd '$RemoteDir' && tar -czf - experiments"" > ""$tmp"""
+                if ($LASTEXITCODE -ne 0) { throw "SSH experiments fetch failed with exit code $LASTEXITCODE" }
+                & $TarExe -xzf $tmp
+            } finally { if (Test-Path $tmp) { Remove-Item -Force $tmp } }
+        } finally { Pop-Location }
+    }    "publish" {
         Invoke-SyncToServer
         Write-Host "[remote] Running build & CTest gate before commit/push ..." -ForegroundColor Cyan
         Invoke-RemoteBash @"
