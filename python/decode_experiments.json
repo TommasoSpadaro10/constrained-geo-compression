@@ -1,0 +1,77 @@
+{
+  "experiments": [
+    {
+      "label": "h4_s1_ref",
+      "description": "Fase 0 Baseline Reference: 1-step H=4 L1-resident (3.9 KB), random split, Euclidean AdamW + MSE/Grad",
+      "num_steps": 1,
+      "hidden_channels": 4,
+      "epochs": 40,
+      "lr": 0.004,
+      "split_mode": "random"
+    },
+    {
+      "label": "h8_s1_ref",
+      "description": "Wide Reference: 1-step H=8 L1-resident (11.3 KB), random split, Euclidean AdamW + MSE/Grad",
+      "num_steps": 1,
+      "hidden_channels": 8,
+      "epochs": 40,
+      "lr": 0.0035,
+      "split_mode": "random"
+    },
+    {
+      "label": "h2_s1_ks_micro",
+      "description": "Ultra-Low-Latency Micro Prior (1-step H=2, 1.55 KB) + Stratified Kennard-Stone Space Enveloping",
+      "num_steps": 1,
+      "hidden_channels": 2,
+      "epochs": 50,
+      "lr": 0.005,
+      "split_mode": "kennard_stone",
+      "grad_loss_weight": 0.10,
+      "ortho_lambda": 0.10
+    },
+    {
+      "label": "h4_s1_ks_cost_ortho",
+      "description": "Wine Cost-Sensitive + Ortho (1-step H=4, 3.9 KB): Kennard-Stone + Asymmetric Front/Nullspace Risk + Channel Decorrelation",
+      "num_steps": 1,
+      "hidden_channels": 4,
+      "epochs": 55,
+      "lr": 0.004,
+      "split_mode": "kennard_stone",
+      "grad_loss_weight": 0.12,
+      "front_cost_alpha": 0.45,
+      "spectral_null_weight": 0.15,
+      "ortho_lambda": 0.20,
+      "patience": 5
+    },
+    {
+      "label": "h4_s1_unified_ncl_fisher",
+      "description": "Wine Unified Optimization on Density-Preserving Split (1-step H=4, 3.9 KB): Joint Dual-Net NCL (0.5) + Mahalanobis Ortho (0.05) + K-FAC Fisher Natural Gradient (blend=0.5) + Consensus Distillation",
+      "num_steps": 1,
+      "hidden_channels": 4,
+      "epochs": 50,
+      "lr": 0.004,
+      "split_mode": "random",
+      "grad_loss_weight": 0.08,
+      "front_cost_alpha": 0.0,
+      "ortho_lambda": 0.05,
+      "ncl_lambda": 0.50,
+      "natural_grad_blend": 0.50,
+      "natural_grad_damping": 0.10,
+      "scheduler": "cosine",
+      "patience": 0
+    },
+    {
+      "label": "h4_s2_ks_admm_cascade",
+      "description": "Wine Orthogonal Latent Cascade (2-step ADMM H=4, 7.9 KB): Depth-vs-Width test with Polar-KS + Inter-Step Mahalanobis Orthogonality (H1 perp H2)",
+      "num_steps": 2,
+      "hidden_channels": 4,
+      "epochs": 50,
+      "lr": 0.0035,
+      "split_mode": "kennard_stone",
+      "grad_loss_weight": 0.08,
+      "front_cost_alpha": 0.0,
+      "ortho_lambda": 0.15,
+      "patience": 0
+    }
+  ]
+}

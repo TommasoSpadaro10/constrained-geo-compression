@@ -12,3 +12,5 @@ weights/
 benchmarks/04_wine_inference/assets/
 datasets/
 third_party/
+experiments/
+models/experiments/
