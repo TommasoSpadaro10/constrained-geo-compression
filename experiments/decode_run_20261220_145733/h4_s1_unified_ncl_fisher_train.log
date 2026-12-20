@@ -1,0 +1,15 @@
+[dct-v6] Loading TRAINING fields ONLY (Uf48, Vf48, QCLOUDf48) | split=random ...
+[train] CNNW v6 (steps=1, H=4, split=random, front=0.0, ortho=0.05, ncl=0.5, natgrad=0.5) on 1376 submaps (val=160, epochs=50) ...
+/data/projects/neural_network/python/train_sdrbench_dct_v6.py:545: UserWarning: Full backward hook is firing when gradients are computed with respect to module outputs since no inputs require gradients. See https://docs.pytorch.org/docs/main/generated/torch.nn.Module.html#torch.nn.Module.register_full_backward_hook for more details.
+  loss.backward()
+  Epoch  5/50 | 256B(64x): 36.35->36.42 dB (+0.06) | 512B(32x): 39.55->39.61 dB (+0.06)
+  Epoch 10/50 | 256B(64x): 36.35->36.44 dB (+0.09) | 512B(32x): 39.55->39.66 dB (+0.11)
+  Epoch 15/50 | 256B(64x): 36.35->36.51 dB (+0.16) | 512B(32x): 39.55->39.76 dB (+0.21)
+  Epoch 20/50 | 256B(64x): 36.35->36.56 dB (+0.21) | 512B(32x): 39.55->39.83 dB (+0.28)
+  Epoch 25/50 | 256B(64x): 36.35->36.57 dB (+0.22) | 512B(32x): 39.55->39.89 dB (+0.34)
+  Epoch 30/50 | 256B(64x): 36.35->36.59 dB (+0.24) | 512B(32x): 39.55->39.91 dB (+0.36)
+  Epoch 35/50 | 256B(64x): 36.35->36.60 dB (+0.24) | 512B(32x): 39.55->39.90 dB (+0.35)
+  Epoch 40/50 | 256B(64x): 36.35->36.60 dB (+0.25) | 512B(32x): 39.55->39.91 dB (+0.36)
+  Epoch 45/50 | 256B(64x): 36.35->36.61 dB (+0.25) | 512B(32x): 39.55->39.92 dB (+0.37)
+  Epoch 50/50 | 256B(64x): 36.35->36.60 dB (+0.25) | 512B(32x): 39.55->39.92 dB (+0.37)
+[train] Exported /data/projects/neural_network/models/experiments/h4_s1_unified_ncl_fisher.bin (3944 B) in 208.6s | C-AVX2 CNNW v6 Parity=1.49e-07

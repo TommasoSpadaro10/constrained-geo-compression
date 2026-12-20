@@ -136,9 +136,21 @@ def main() -> None:
         train_cmd = [
             args.python, "-u", "python/train_sdrbench_dct_v6.py",
             "--num-steps", str(steps), "--hidden-channels", str(hidden), "--epochs", str(epochs),
-            "--lr", str(exp.get("lr", 3.5e-3)), "--seed", str(exp.get("seed", 20261219)),
+            "--lr", str(exp.get("lr", 3.5e-3)),
+            "--weight-decay", str(exp.get("weight_decay", 1e-4)),
+            "--seed", str(exp.get("seed", 20261219)),
             "--grad-loss-weight", str(exp.get("grad_loss_weight", 0.08)),
-            "--batch-size", str(exp.get("batch_size", 32)), "--out-name", out_name,
+            "--batch-size", str(exp.get("batch_size", 32)),
+            "--split-mode", str(exp.get("split_mode", "random")),
+            "--front-cost-alpha", str(exp.get("front_cost_alpha", 0.0)),
+            "--spectral-null-weight", str(exp.get("spectral_null_weight", 0.0)),
+            "--ortho-lambda", str(exp.get("ortho_lambda", 0.0)),
+            "--ncl-lambda", str(exp.get("ncl_lambda", 0.0)),
+            "--natural-grad-blend", str(exp.get("natural_grad_blend", 0.0)),
+            "--natural-grad-damping", str(exp.get("natural_grad_damping", 0.1)),
+            "--scheduler", str(exp.get("scheduler", "cosine")),
+            "--patience", str(exp.get("patience", 0)),
+            "--out-name", out_name,
         ]
         tr = run(train_cmd, exp_dir / f"{label}_train.log")
         train_s = time.perf_counter() - t0

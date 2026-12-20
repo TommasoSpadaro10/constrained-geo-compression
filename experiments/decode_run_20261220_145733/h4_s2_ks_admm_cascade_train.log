@@ -1,0 +1,13 @@
+[dct-v6] Loading TRAINING fields ONLY (Uf48, Vf48, QCLOUDf48) | split=kennard_stone ...
+[train] CNNW v6 (steps=2, H=4, split=kennard_stone, front=0.0, ortho=0.15, ncl=0.0, natgrad=0.0) on 1374 submaps (val=162, epochs=50) ...
+  Epoch  5/50 | 256B(64x): 38.94->39.02 dB (+0.08) | 512B(32x): 42.10->42.15 dB (+0.04)
+  Epoch 10/50 | 256B(64x): 38.94->39.05 dB (+0.10) | 512B(32x): 42.10->42.19 dB (+0.08)
+  Epoch 15/50 | 256B(64x): 38.94->39.06 dB (+0.11) | 512B(32x): 42.10->42.19 dB (+0.09)
+  Epoch 20/50 | 256B(64x): 38.94->39.06 dB (+0.12) | 512B(32x): 42.10->42.19 dB (+0.08)
+  Epoch 25/50 | 256B(64x): 38.94->39.06 dB (+0.11) | 512B(32x): 42.10->42.19 dB (+0.09)
+  Epoch 30/50 | 256B(64x): 38.94->39.08 dB (+0.14) | 512B(32x): 42.10->42.22 dB (+0.12)
+  Epoch 35/50 | 256B(64x): 38.94->39.10 dB (+0.15) | 512B(32x): 42.10->42.25 dB (+0.14)
+  Epoch 40/50 | 256B(64x): 38.94->39.10 dB (+0.15) | 512B(32x): 42.10->42.25 dB (+0.14)
+  Epoch 45/50 | 256B(64x): 38.94->39.11 dB (+0.16) | 512B(32x): 42.10->42.25 dB (+0.15)
+  Epoch 50/50 | 256B(64x): 38.94->39.10 dB (+0.16) | 512B(32x): 42.10->42.25 dB (+0.15)
+[train] Exported /data/projects/neural_network/models/experiments/h4_s2_ks_admm_cascade.bin (7868 B) in 202.5s | C-AVX2 CNNW v6 Parity=5.96e-08
