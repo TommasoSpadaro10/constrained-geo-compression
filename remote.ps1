@@ -17,7 +17,7 @@
 #>
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("sync", "build", "test", "bench", "demo", "train", "pull", "status", "publish", "decode-data", "decode-exp", "mri-train")]
+    [ValidateSet("sync", "build", "test", "bench", "demo", "train", "pull", "status", "publish", "decode-data", "decode-exp", "mri-train", "mri-exp")]
     [string]$Action = "test",
 
     [string]$Message = "",
@@ -210,6 +210,25 @@ cmake --build build -j2 --target bench_medical_mri
             try {
                 cmd /c "ssh -n -o BatchMode=yes $RemoteHost ""cd '$RemoteDir' && tar -czf - models/unrolled_*mri*.bin benchmarks/08_medical_mri/medical_mri_heldout.bin"" > ""$tmp"""
                 if ($LASTEXITCODE -ne 0) { throw "SSH medical artifacts fetch failed with exit code $LASTEXITCODE" }
+                & $TarExe -xzf $tmp
+            } finally { if (Test-Path $tmp) { Remove-Item -Force $tmp } }
+        } finally { Pop-Location }
+    }
+    "mri-exp" {
+        Invoke-SyncToServer
+        $only = if ([string]::IsNullOrWhiteSpace($Message)) { "" } else { "--only $Message" }
+        Write-Host "[remote] Running 6 Medical MRI Training Paradigm experiments on $RemoteHost (-j2 build) ..." -ForegroundColor Cyan
+        Invoke-RemoteBash @"
+cd $RemoteDir
+python3 -u python/run_mri_experiments.py $only
+"@
+        Write-Host "[remote] Fetching experiments/mri_paradigms_* ..." -ForegroundColor Cyan
+        Push-Location $RepoRoot
+        try {
+            $tmp = Join-Path $env:TEMP ("cgc_mri_exp_" + [guid]::NewGuid().ToString("N") + ".tgz")
+            try {
+                cmd /c "ssh -n -o BatchMode=yes $RemoteHost ""cd '$RemoteDir' && tar -czf - experiments/mri_paradigms_*"" > ""$tmp"""
+                if ($LASTEXITCODE -ne 0) { throw "SSH mri experiments fetch failed with exit code $LASTEXITCODE" }
                 & $TarExe -xzf $tmp
             } finally { if (Test-Path $tmp) { Remove-Item -Force $tmp } }
         } finally { Pop-Location }
