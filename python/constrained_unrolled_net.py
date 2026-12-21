@@ -96,6 +96,11 @@ def get_c_lib(so_path: Optional[str] = None) -> ctypes.CDLL:
     ]
     lib.conv2d_forward_avx2.restype = None
 
+    lib.conv2d_forward_fused_relu_avx2.argtypes = [
+        c_float_p, c_float_p, c_float_p, c_float_p, c_sz, c_sz, c_sz, c_sz, c_sz, c_sz
+    ]
+    lib.conv2d_forward_fused_relu_avx2.restype = None
+
     lib.conv3d_forward_avx2.argtypes = [
         c_float_p, c_float_p, c_float_p, c_float_p, c_sz, c_sz, c_sz, c_sz, c_sz, c_sz
     ]
@@ -108,6 +113,16 @@ def get_c_lib(so_path: Optional[str] = None) -> ctypes.CDLL:
 
     lib.dct3d_16_get_mode_order.argtypes = [ctypes.POINTER(ctypes.c_uint16)]
     lib.dct3d_16_get_mode_order.restype = None
+
+    lib.fft2d_complex_forward_avx2.argtypes = [
+        c_float_p, c_float_p, c_float_p, c_float_p, c_sz, c_sz, c_float_p
+    ]
+    lib.fft2d_complex_forward_avx2.restype = None
+
+    lib.fft2d_complex_inverse_avx2.argtypes = [
+        c_float_p, c_float_p, c_float_p, c_float_p, c_sz, c_sz, c_float_p
+    ]
+    lib.fft2d_complex_inverse_avx2.restype = None
 
     lib.relu_epilogue_avx2.argtypes = [c_float_p, c_sz]
     lib.relu_epilogue_avx2.restype = None
@@ -703,6 +718,72 @@ class ADMMUnrolledNet3D(nn.Module):
             self.blocks.append(nn.Sequential(c1, nn.ReLU(inplace=True), c2, nn.ReLU(inplace=True), c3))
 
 
+class ADMMComplexKSpaceNet2D(nn.Module):
+    """CNNW v7: 3-Layer 2D Complex Physics-Conditioned MRI k-Space ADMM Unrolled Network.
+    Inputs (6 channels): `[Re(v), Im(v), Re(u), Im(u), |x_range|, |grad_2d(|x_range|)|]`
+    Outputs (2 channels): `[dRe, dIm]` planar complex spatial residual."""
+
+    def __init__(
+        self,
+        num_steps: int = 3,
+        hidden_channels: int = 16,
+        kernel_size: int = 3,
+    ):
+        super().__init__()
+        self.num_steps = num_steps
+        self.in_channels = 6
+        self.out_channels = 2
+        self.hidden_channels = hidden_channels
+        self.kernel_size = kernel_size
+        pad = kernel_size // 2
+
+        self.blocks = nn.ModuleList()
+        for _ in range(num_steps):
+            c1 = nn.Conv2d(6, hidden_channels, kernel_size, padding=pad)
+            c2 = nn.Conv2d(hidden_channels, hidden_channels, kernel_size, padding=pad)
+            c3 = nn.Conv2d(hidden_channels, 2, kernel_size, padding=pad)
+            nn.init.zeros_(c3.weight)
+            nn.init.zeros_(c3.bias)
+            self.blocks.append(nn.Sequential(c1, nn.ReLU(inplace=True), c2, nn.ReLU(inplace=True), c3))
+
+
+def verify_c_avx2_fft2d_parity(height: int = 64, width: int = 64) -> float:
+    """Verify bit-level/FP32 equivalence between `torch.fft.fft2(..., norm='ortho')` and C11 `fft2d_complex_forward_avx2`."""
+    lib = get_c_lib()
+    rng = np.random.default_rng(20261220)
+    re = aligned_empty_f32(height * width, 64)
+    im = aligned_empty_f32(height * width, 64)
+    np.copyto(re, rng.standard_normal(height * width, dtype=np.float32))
+    np.copyto(im, rng.standard_normal(height * width, dtype=np.float32))
+
+    out_re = aligned_empty_f32(height * width, 64)
+    out_im = aligned_empty_f32(height * width, 64)
+    scratch = aligned_empty_f32(2 * height * width, 64)
+    c_float_p = ctypes.POINTER(ctypes.c_float)
+
+    lib.fft2d_complex_forward_avx2(
+        re.ctypes.data_as(c_float_p),
+        im.ctypes.data_as(c_float_p),
+        out_re.ctypes.data_as(c_float_p),
+        out_im.ctypes.data_as(c_float_p),
+        height,
+        width,
+        scratch.ctypes.data_as(c_float_p),
+    )
+
+    z_torch = torch.complex(
+        torch.from_numpy(re.reshape(height, width)),
+        torch.from_numpy(im.reshape(height, width)),
+    )
+    f_torch = torch.fft.fft2(z_torch, norm="ortho")
+    diff_re = float(np.max(np.abs(f_torch.real.numpy().reshape(-1) - out_re)))
+    diff_im = float(np.max(np.abs(f_torch.imag.numpy().reshape(-1) - out_im)))
+    max_diff = max(diff_re, diff_im)
+    if max_diff > 1e-4:
+        raise AssertionError(f"C-AVX2 2D Complex FFT parity failed: max_diff={max_diff:.3e}")
+    return max_diff
+
+
 def get_dct3d_mode_order() -> np.ndarray:
     """Return exact 4096-element 3D-DCT-II mode ordering table matching C11 `dct3d_16_get_mode_order`."""
     lib = get_c_lib()
@@ -719,7 +800,7 @@ CNNW_MAGIC = 0x434E4E57
 
 
 def export_weights_to_bin(model: nn.Module, filepath: str) -> Dict[str, int]:
-    """Export 1D, 2D, or 3D unrolled model weights to flat binary CNNW format (v1..v6)."""
+    """Export 1D, 2D, or 3D unrolled model weights to flat binary CNNW format (v1..v7)."""
     os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
     conv0 = model.blocks[0][0]
     in_ch = int(conv0.in_channels)
@@ -733,7 +814,7 @@ def export_weights_to_bin(model: nn.Module, filepath: str) -> Dict[str, int]:
     if is_3d:
         ver = 6 if in_ch >= 4 else 5
     elif is_2d:
-        ver = 4 if in_ch >= 2 else 3
+        ver = 7 if (in_ch == 6 and len(model.blocks[0]) >= 5) else (4 if in_ch >= 2 else 3)
     else:
         ver = 2 if in_ch >= 2 else 1
 
@@ -758,6 +839,7 @@ def export_weights_to_bin(model: nn.Module, filepath: str) -> Dict[str, int]:
         "num_blocks": len(model.blocks),
         "version": ver,
         "in_channels": in_ch,
+        "out_channels": 2 if ver == 7 else 1,
         "hidden_channels": hid_ch,
         "kernel_size": k_sz,
         "spatial_dims": 3 if is_3d else (2 if is_2d else 1),
@@ -766,24 +848,25 @@ def export_weights_to_bin(model: nn.Module, filepath: str) -> Dict[str, int]:
 
 
 def load_weights_from_bin(filepath: str) -> Dict[str, object]:
-    """Parse a CNNW v1..v6 flat binary file from disk (matching C++ `UnrolledWeights::parse_buffer`)."""
+    """Parse a CNNW v1..v7 flat binary file from disk (matching C++ `UnrolledWeights::parse_buffer`)."""
     with open(filepath, "rb") as f:
         raw = f.read()
     if len(raw) < 20:
         raise ValueError("File too small for CNNW header.")
     magic, num_blocks, ver, hid_ch, k_sz = struct.unpack("<5I", raw[:20])
-    if magic != CNNW_MAGIC or ver not in (1, 2, 3, 4, 5, 6):
+    if magic != CNNW_MAGIC or ver not in (1, 2, 3, 4, 5, 6, 7):
         raise ValueError(f"Invalid CNNW header: magic=0x{magic:08X}, version={ver}.")
 
-    sdim = 3 if ver >= 5 else (2 if ver >= 3 else 1)
-    in_ch = 4 if ver == 6 else (2 if ver in (2, 4, 5) else 1)
+    sdim = 3 if ver in (5, 6) else (2 if ver >= 3 else 1)
+    in_ch = 6 if ver == 7 else (4 if ver == 6 else (2 if ver in (2, 4, 5) else 1))
+    out_ch = 2 if ver == 7 else 1
     k_elems = (k_sz ** 3) if sdim == 3 else ((k_sz * k_sz) if sdim == 2 else k_sz)
     w1_elems = hid_ch * in_ch * k_elems
     b1_elems = hid_ch
     w2_elems = (hid_ch * hid_ch * k_elems) if ver >= 5 else (hid_ch * k_elems)
     b2_elems = hid_ch if ver >= 5 else 1
-    w3_elems = (hid_ch * k_elems) if ver >= 5 else 0
-    b3_elems = 1 if ver >= 5 else 0
+    w3_elems = (out_ch * hid_ch * k_elems) if ver >= 5 else 0
+    b3_elems = out_ch if ver >= 5 else 0
     block_floats = w1_elems + b1_elems + w2_elems + b2_elems + w3_elems + b3_elems
     expected_bytes = 20 + num_blocks * block_floats * 4
     if len(raw) < expected_bytes:
@@ -867,6 +950,39 @@ def verify_c_avx2_network_parity(model: nn.Module, filepath: str, spatial_size: 
                     blk_c["b3"].ctypes.data_as(c_float_p),
                     out_buf.ctypes.data_as(c_float_p),
                     hid_ch, 1, k_sz, D, H, W,
+                )
+            elif sdim == 2 and int(parsed["version"]) == 7:
+                H = W = spatial_size
+                n = H * W
+                x_np = rng.standard_normal((1, in_ch, H, W), dtype=np.float32)
+                y_py = blk_py(torch.from_numpy(x_np)).numpy().reshape(-1)
+
+                in_flat = aligned_empty_f32(in_ch * n, 64)
+                np.copyto(in_flat, x_np.reshape(-1))
+                hid1_buf = aligned_empty_f32(hid_ch * n, 64)
+                hid2_buf = aligned_empty_f32(hid_ch * n, 64)
+                out_buf = aligned_empty_f32(2 * n, 64)
+
+                lib.conv2d_forward_fused_relu_avx2(
+                    in_flat.ctypes.data_as(c_float_p),
+                    blk_c["w1"].ctypes.data_as(c_float_p),
+                    blk_c["b1"].ctypes.data_as(c_float_p),
+                    hid1_buf.ctypes.data_as(c_float_p),
+                    in_ch, hid_ch, k_sz, k_sz, H, W,
+                )
+                lib.conv2d_forward_fused_relu_avx2(
+                    hid1_buf.ctypes.data_as(c_float_p),
+                    blk_c["w2"].ctypes.data_as(c_float_p),
+                    blk_c["b2"].ctypes.data_as(c_float_p),
+                    hid2_buf.ctypes.data_as(c_float_p),
+                    hid_ch, hid_ch, k_sz, k_sz, H, W,
+                )
+                lib.conv2d_forward_avx2(
+                    hid2_buf.ctypes.data_as(c_float_p),
+                    blk_c["w3"].ctypes.data_as(c_float_p),
+                    blk_c["b3"].ctypes.data_as(c_float_p),
+                    out_buf.ctypes.data_as(c_float_p),
+                    hid_ch, 2, k_sz, k_sz, H, W,
                 )
             elif sdim == 2:
                 H = W = spatial_size

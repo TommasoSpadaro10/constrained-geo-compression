@@ -2591,6 +2591,96 @@ static void test_dct3d_and_cnnw_v6() {
     std::cout << "[PASS] DCT3D-II AVX2 & CNNW v6 Physics-Conditioned [v, u, x_range, |grad|] Range-Nullspace Solver\n";
 }
 
+static void test_kspace2d_and_cnnw_v7() {
+    nn::MemoryArena arena(16 * 1024 * 1024, 64);
+    const size_t used_before = arena.used();
+
+    std::mt19937 rng(20261220);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+
+    /* 1. Non-square (32x64) & square (64x64) 2D Complex FFT scalar vs AVX2 parity + Parseval + Inverse */
+    for (auto [H, W] : { std::pair<size_t, size_t>{32u, 64u}, std::pair<size_t, size_t>{64u, 64u} }) {
+        const size_t P = H * W;
+        std::vector<float> re(P), im(P), f_re_sc(P), f_im_sc(P), f_re_av(P), f_im_av(P), r_re(P), r_im(P), scr(2u * P);
+        double e_in = 0.0, e_out = 0.0;
+        for (size_t i = 0; i < P; ++i) {
+            re[i] = dist(rng);
+            im[i] = dist(rng);
+            e_in += static_cast<double>(re[i]) * re[i] + static_cast<double>(im[i]) * im[i];
+        }
+        fft2d_complex_forward_scalar(re.data(), im.data(), f_re_sc.data(), f_im_sc.data(), H, W, scr.data());
+        fft2d_complex_forward_avx2(re.data(), im.data(), f_re_av.data(), f_im_av.data(), H, W, scr.data());
+
+        float max_diff_fwd = 0.0f;
+        for (size_t i = 0; i < P; ++i) {
+            max_diff_fwd = std::max(max_diff_fwd, std::abs(f_re_sc[i] - f_re_av[i]));
+            max_diff_fwd = std::max(max_diff_fwd, std::abs(f_im_sc[i] - f_im_av[i]));
+            e_out += static_cast<double>(f_re_av[i]) * f_re_av[i] + static_cast<double>(f_im_av[i]) * f_im_av[i];
+        }
+        check_true(max_diff_fwd < 1e-4f, "fft2d_complex_forward_avx2 matches scalar reference");
+        check_true(std::abs(e_in - e_out) / std::max(1.0, e_in) < 1e-5, "fft2d_complex Parseval unitarity ||Fx||_2 == ||x||_2");
+
+        fft2d_complex_inverse_avx2(f_re_av.data(), f_im_av.data(), r_re.data(), r_im.data(), H, W, scr.data());
+        float max_diff_inv = 0.0f;
+        for (size_t i = 0; i < P; ++i) {
+            max_diff_inv = std::max(max_diff_inv, std::abs(re[i] - r_re[i]));
+            max_diff_inv = std::max(max_diff_inv, std::abs(im[i] - r_im[i]));
+        }
+        check_true(max_diff_inv < 1e-5f, "fft2d_complex_inverse_avx2(fft2d_complex_forward_avx2(z)) == z");
+    }
+
+    /* 2. KSpace2DOperator Adjoint <Ax, y> == <x, A^T y>, Nullspace parity, and CNNW v7 Range-Nullspace Solver */
+    constexpr size_t H = 64u, W = 64u, P = H * W, N = 2u * P;
+    auto mask_4x = nn::KSpace2DOperator::make_cartesian_1d_mask(H, W, 4u, 0.08f);
+    nn::KSpace2DOperator k_op(H, W, mask_4x);
+    const size_t M2 = k_op.range_dim();
+
+    std::vector<float> x(N), y_rand(M2), ax(M2), aty(N), xr(N), fy(N), ns_sc(N), ns_av(N), scr4(4u * P);
+    for (float& v : x) v = dist(rng);
+    for (float& v : y_rand) v = dist(rng);
+    for (float& v : fy) v = dist(rng);
+
+    k_op.forward(x, ax, arena);
+    k_op.adjoint(y_rand, aty, arena);
+    double lhs = 0.0, rhs = 0.0;
+    for (size_t i = 0; i < M2; ++i) lhs += static_cast<double>(ax[i]) * y_rand[i];
+    for (size_t i = 0; i < N; ++i)  rhs += static_cast<double>(x[i]) * aty[i];
+    check_true(std::abs(lhs - rhs) / std::max(1.0, std::abs(lhs)) < 1e-5, "KSpace2DOperator exact inner-product adjoint <Ax, y> == <x, A^T y>");
+
+    k_op.pinv(ax, xr, arena);
+    kspace2d_nullspace_compose_scalar(xr.data(), fy.data(), ns_sc.data(), H, W, mask_4x.data(), mask_4x.size(), scr4.data());
+    kspace2d_nullspace_compose_avx2(xr.data(), fy.data(), ns_av.data(), H, W, mask_4x.data(), mask_4x.size(), scr4.data());
+    float max_ns = 0.0f;
+    for (size_t i = 0; i < N; ++i) max_ns = std::max(max_ns, std::abs(ns_sc[i] - ns_av[i]));
+    check_true(max_ns < 1e-4f, "kspace2d_nullspace_compose_avx2 matches scalar reference");
+
+    nn::UnrolledWeights w7 = nn::UnrolledWeights::make_random(2u, 8u, 3u, 2026u, 0.05f, 6u, 2u);
+    check_true(w7.version() == 7u && w7.is_complex_2d() && w7.in_channels() == 6u && w7.out_channels() == 2u, "CNNW v7 metadata valid (IC=6, OC=2)");
+
+    nn::ConstrainedSolver solver7(w7);
+    std::vector<float> x_hat(N), ax_hat(M2);
+    nn::ConstrainedSolver::Config cfg{};
+    cfg.use_admm = true;
+    cfg.use_box_constraint = true;
+    cfg.box_min = -2.0f;
+    cfg.box_max =  2.0f;
+    cfg.enforce_final_nullspace = true;
+    cfg.spatial_height = H;
+    cfg.spatial_width  = W;
+
+    solver7.solve_static(k_op, ax, x_hat, arena, cfg);
+    k_op.forward(x_hat, ax_hat, arena);
+    double err2 = 0.0;
+    for (size_t i = 0; i < M2; ++i) {
+        double d = static_cast<double>(ax_hat[i]) - static_cast<double>(ax[i]);
+        err2 += d * d;
+    }
+    check_true(std::sqrt(err2) < 1e-5, "KSpace2DOperator + CNNW v7 ConstrainedSolver satisfies ||Ax - y||_2 < 1e-5");
+    check_true(arena.used() == used_before, "KSpace2DOperator + CNNW v7 zero MemoryArena leak");
+
+    std::cout << "[PASS] 2D Complex FFT AVX2, KSpace2DOperator & CNNW v7 Complex MRI Range-Nullspace Solver\n";
+}
+
 int main() {
     std::cout << "====================================================================\n";
     std::cout << "  HYPERURANION SCIENTIFIC & NEURAL ENGINE - QA VERIFICATION SUITE   \n";
@@ -2622,6 +2712,7 @@ int main() {
     test_hw_profile_json_loader();
     test_cnnw_v5_conv3d_and_solver();
     test_dct3d_and_cnnw_v6();
+    test_kspace2d_and_cnnw_v7();
     std::cout << "====================================================================\n";
     std::cout << "  TUTTI I TEST INVARIANTI E BENCHMARK SUPERATI CON SUCCESSO!        \n";
     std::cout << "====================================================================\n";

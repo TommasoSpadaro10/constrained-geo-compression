@@ -159,6 +159,44 @@ inline void compute_grad3d_mag(const float* vol, float* grad_out, size_t D, size
     }
 }
 
+/* Complex 2D magnitude |z| = sqrt(Re^2 + Im^2 + eps) and central-difference 2D gradient ||grad(|z|)||_2 */
+inline void compute_complex2d_mag_and_grad(
+    const float* re,
+    const float* im,
+    float* mag_out,
+    float* grad_out,
+    size_t H,
+    size_t W) noexcept
+{
+    const size_t P = H * W;
+    size_t i = 0u;
+#ifdef __AVX2__
+    const __m256 v_eps = _mm256_set1_ps(1e-12f);
+    for (; i + 8u <= P; i += 8u) {
+        const __m256 vr = _mm256_loadu_ps(re + i);
+        const __m256 vi = _mm256_loadu_ps(im + i);
+        __m256 s = _mm256_fmadd_ps(vr, vr, v_eps);
+        s = _mm256_fmadd_ps(vi, vi, s);
+        _mm256_storeu_ps(mag_out + i, _mm256_sqrt_ps(s));
+    }
+#endif
+    for (; i < P; ++i) {
+        mag_out[i] = std::sqrt(re[i] * re[i] + im[i] * im[i] + 1e-12f);
+    }
+
+    for (size_t y = 0; y < H; ++y) {
+        const size_t ym = (y > 0) ? (y - 1) : 0;
+        const size_t yp = (y + 1 < H) ? (y + 1) : (H - 1);
+        for (size_t x = 0; x < W; ++x) {
+            const size_t xm = (x > 0) ? (x - 1) : 0;
+            const size_t xp = (x + 1 < W) ? (x + 1) : (W - 1);
+            const float gx = 0.5f * (mag_out[y * W + xp] - mag_out[y * W + xm]);
+            const float gy = 0.5f * (mag_out[yp * W + x] - mag_out[ym * W + x]);
+            grad_out[y * W + x] = std::sqrt(gx * gx + gy * gy + 1e-12f);
+        }
+    }
+}
+
 } // namespace detail
 
 /* Snodo 5: C++20 Concept for compile-time static operator dispatch (zero vtable overhead) */
@@ -196,7 +234,8 @@ struct UnrolledBlockWeights {
  * version == 3: 2D-CNN, in_channels = 1 (2D spatial tomography/imagery)
  * version == 4: 2D-CNN, in_channels = 2 (2D Primal-Dual ADMM [v, u])
  * version == 5: 3D-CNN, in_channels = 2 (3-layer 3D Spatial Primal-Dual ADMM [v_3d, u_3d])
- * version == 6: 3D-CNN, in_channels = 4 (Physics-Conditioned 3D ADMM [v_3d, u_3d, x_range_3d, |grad_3d(x_range)|]) */
+ * version == 6: 3D-CNN, in_channels = 4 (Physics-Conditioned 3D ADMM [v_3d, u_3d, x_range_3d, |grad_3d(x_range)|])
+ * version == 7: 2D-Complex-CNN, in_channels = 6, out_channels = 2 (3-layer Complex MRI k-Space ADMM [Re_v, Im_v, Re_u, Im_u, |x_range|, |grad_2d(|x_range|)|] -> [dRe, dIm]) */
 class UnrolledWeights {
 public:
     UnrolledWeights() = default;
@@ -220,9 +259,11 @@ public:
     [[nodiscard]] uint32_t num_blocks() const noexcept { return num_blocks_; }
     [[nodiscard]] uint32_t version() const noexcept { return version_; }
     [[nodiscard]] uint32_t in_channels() const noexcept { return in_channels_; }
+    [[nodiscard]] uint32_t out_channels() const noexcept { return (version_ == 7u) ? 2u : 1u; }
     [[nodiscard]] uint32_t spatial_dims() const noexcept { return spatial_dims_; }
     [[nodiscard]] bool     is_2d() const noexcept { return spatial_dims_ == 2u; }
     [[nodiscard]] bool     is_3d() const noexcept { return spatial_dims_ == 3u; }
+    [[nodiscard]] bool     is_complex_2d() const noexcept { return version_ == 7u; }
     [[nodiscard]] uint32_t hidden_channels() const noexcept { return hidden_channels_; }
     [[nodiscard]] uint32_t kernel_size() const noexcept { return kernel_size_; }
     [[nodiscard]] const std::vector<UnrolledBlockWeights>& blocks() const noexcept { return blocks_; }
@@ -339,9 +380,12 @@ public:
             }
             std::memset(u_cur.data(), 0, n * sizeof(float));
             const size_t ic_n = weights_.in_channels();
-            auto dual_in = (ic_n >= 2u) ? arena.allocate_span<float>(ic_n * n, 64) : std::span<float>{};
+            const size_t dual_floats = weights_.is_complex_2d() ? (3u * n) : (ic_n * n);
+            auto dual_in = (ic_n >= 2u) ? arena.allocate_span<float>(dual_floats, 64) : std::span<float>{};
             if (ic_n == 4u) {
                 prepare_physics_cond(x_range.data(), dual_in.data() + 2 * n, dual_in.data() + 3 * n, n, cfg);
+            } else if (weights_.is_complex_2d()) {
+                prepare_complex2d_physics_cond(x_range.data(), dual_in.data() + 2 * n, dual_in.data() + (5u * n) / 2u, n, cfg);
             }
 
             for (const auto& blk : weights_.blocks()) {
@@ -360,9 +404,12 @@ public:
         }
 
         const size_t ic_n = weights_.in_channels();
-        auto dual_in = (ic_n >= 2u) ? arena.allocate_span<float>(ic_n * n, 64) : std::span<float>{};
+        const size_t dual_floats = weights_.is_complex_2d() ? (3u * n) : (ic_n * n);
+        auto dual_in = (ic_n >= 2u) ? arena.allocate_span<float>(dual_floats, 64) : std::span<float>{};
         if (ic_n == 4u) {
             prepare_physics_cond(x_range.data(), dual_in.data() + 2 * n, dual_in.data() + 3 * n, n, cfg);
+        } else if (weights_.is_complex_2d()) {
+            prepare_complex2d_physics_cond(x_range.data(), dual_in.data() + 2 * n, dual_in.data() + (5u * n) / 2u, n, cfg);
         }
 
         for (const auto& blk : weights_.blocks()) {
@@ -386,6 +433,13 @@ private:
         const float* x_range,
         float* x_range_3d_out,
         float* grad_mag_3d_out,
+        size_t n,
+        const Config& cfg) const;
+
+    void prepare_complex2d_physics_cond(
+        const float* x_range_complex,
+        float* mag_2d_out,
+        float* grad_mag_2d_out,
         size_t n,
         const Config& cfg) const;
 

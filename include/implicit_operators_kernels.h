@@ -117,6 +117,25 @@ void dct3d_16_subsampled_adjoint_avx2(const float* y_in, float* out_3d, const ui
 void dct3d_16_nullspace_compose_scalar(const float* x_range, const float* f_y, float* x_out, const uint16_t* mode_indices, size_t m, float* scratch);
 void dct3d_16_nullspace_compose_avx2(const float* x_range, const float* f_y, float* x_out, const uint16_t* mode_indices, size_t m, float* scratch);
 
+/* --- Unitary Orthonormal 2D Complex FFT & Subsampled MRI k-Space Operator ---
+ * Planar complex representation: `x_complex = [Re(H*W), Im(H*W)]` (2*H*W floats),
+ * `y_complex = [Re(M), Im(M)]` (2*M floats).
+ * Power-of-2 dimensions `height, width` in [2, 1024].
+ * Orthonormal scaling `1 / sqrt(H * W)` => F^* * F = I, A * A^T = I_{2M}, A^+ = A^T.
+ * `scratch` must provide >= 2*H*W floats for fft2d_complex_* and >= 4*H*W floats for kspace2d_*. */
+void fft2d_complex_forward_scalar(const float* in_re, const float* in_im, float* out_re, float* out_im, size_t height, size_t width, float* scratch);
+void fft2d_complex_inverse_scalar(const float* in_re, const float* in_im, float* out_re, float* out_im, size_t height, size_t width, float* scratch);
+void fft2d_complex_forward_avx2(const float* in_re, const float* in_im, float* out_re, float* out_im, size_t height, size_t width, float* scratch);
+void fft2d_complex_inverse_avx2(const float* in_re, const float* in_im, float* out_re, float* out_im, size_t height, size_t width, float* scratch);
+
+void kspace2d_subsampled_forward_scalar(const float* x_complex, float* y_complex, size_t height, size_t width, const uint32_t* sample_indices, size_t m_samples, float* scratch);
+void kspace2d_subsampled_adjoint_scalar(const float* y_complex, float* x_complex, size_t height, size_t width, const uint32_t* sample_indices, size_t m_samples, float* scratch);
+void kspace2d_subsampled_forward_avx2(const float* x_complex, float* y_complex, size_t height, size_t width, const uint32_t* sample_indices, size_t m_samples, float* scratch);
+void kspace2d_subsampled_adjoint_avx2(const float* y_complex, float* x_complex, size_t height, size_t width, const uint32_t* sample_indices, size_t m_samples, float* scratch);
+
+void kspace2d_nullspace_compose_scalar(const float* x_range, const float* f_y, float* x_out, size_t height, size_t width, const uint32_t* sample_indices, size_t m_samples, float* scratch);
+void kspace2d_nullspace_compose_avx2(const float* x_range, const float* f_y, float* x_out, size_t height, size_t width, const uint32_t* sample_indices, size_t m_samples, float* scratch);
+
 #ifdef __cplusplus
 }
 #endif

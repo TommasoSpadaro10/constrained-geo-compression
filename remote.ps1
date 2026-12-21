@@ -17,7 +17,7 @@
 #>
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("sync", "build", "test", "bench", "demo", "train", "pull", "status", "publish", "decode-data", "decode-exp")]
+    [ValidateSet("sync", "build", "test", "bench", "demo", "train", "pull", "status", "publish", "decode-data", "decode-exp", "mri-train")]
     [string]$Action = "test",
 
     [string]$Message = "",
@@ -91,6 +91,7 @@ cmake --build build -j2
 ./build/bench_wine_inference
 if [ -x ./build/bench_octomap_swarm ]; then ./build/bench_octomap_swarm; fi
 if [ -x ./build/bench_sdrbench ]; then ./build/bench_sdrbench; fi
+if [ -x ./build/bench_medical_mri ]; then ./build/bench_medical_mri; fi
 "@
     }
     "demo" {
@@ -186,6 +187,29 @@ python3 -u python/run_decode_experiments.py $only
             try {
                 cmd /c "ssh -n -o BatchMode=yes $RemoteHost ""cd '$RemoteDir' && tar -czf - experiments"" > ""$tmp"""
                 if ($LASTEXITCODE -ne 0) { throw "SSH experiments fetch failed with exit code $LASTEXITCODE" }
+                & $TarExe -xzf $tmp
+            } finally { if (Test-Path $tmp) { Remove-Item -Force $tmp } }
+        } finally { Pop-Location }
+    }
+    "mri-train" {
+        Invoke-SyncToServer
+        Write-Host "[remote] Preparing Stanford Raw k-Space + IXI 3D Brain & training Medical CNNW v6/v7 priors ..." -ForegroundColor Cyan
+        Invoke-RemoteBash @"
+cd $RemoteDir
+cmake -B build
+cmake --build build -j2 --target nn_kernels_shared
+python3 -u python/prepare_and_train_medical_mri.py
+cmake -B build
+cmake --build build -j2 --target bench_medical_mri
+./build/bench_medical_mri
+"@
+        Write-Host "[remote] Fetching trained medical models + held-out fixture back to local workspace ..." -ForegroundColor Cyan
+        Push-Location $RepoRoot
+        try {
+            $tmp = Join-Path $env:TEMP ("cgc_mri_" + [guid]::NewGuid().ToString("N") + ".tgz")
+            try {
+                cmd /c "ssh -n -o BatchMode=yes $RemoteHost ""cd '$RemoteDir' && tar -czf - models/unrolled_*mri*.bin benchmarks/08_medical_mri/medical_mri_heldout.bin"" > ""$tmp"""
+                if ($LASTEXITCODE -ne 0) { throw "SSH medical artifacts fetch failed with exit code $LASTEXITCODE" }
                 & $TarExe -xzf $tmp
             } finally { if (Test-Path $tmp) { Remove-Item -Force $tmp } }
         } finally { Pop-Location }

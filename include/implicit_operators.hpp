@@ -586,4 +586,203 @@ private:
     std::vector<uint16_t> modes_;
 };
 
+/* ==========================================================================
+ * Unitary Subsampled 2D Complex Fourier k-Space MRI Operator (A = P_Omega * F_2D)
+ * Planar complex vectors:
+ *   x = [Re(H*W), Im(H*W)] in R^{2*H*W}
+ *   y = [Re(M),   Im(M)]   in R^{2*M}
+ * Since F_2D is unitary (1/sqrt(H*W)) and sample_indices are unique in [0, H*W),
+ * A * A^T = I_{2M} => A^+ = A^T (exact tight frame, zero iterative inversion).
+ * ========================================================================== */
+class KSpace2DOperator final : public LinearOperator {
+public:
+    KSpace2DOperator(size_t height, size_t width, std::span<const uint32_t> sample_indices)
+        : height_(height), width_(width), pixels_(height * width), m_samples_(sample_indices.size())
+    {
+        auto is_pow2 = [](size_t v) noexcept { return v >= 2u && v <= 1024u && ((v & (v - 1u)) == 0u); };
+        if (!is_pow2(height) || !is_pow2(width)) {
+            throw std::invalid_argument("KSpace2DOperator: height and width must be powers of 2 in [2, 1024].");
+        }
+        if (m_samples_ == 0u || m_samples_ > pixels_) {
+            throw std::invalid_argument("KSpace2DOperator: m_samples must be in [1, height * width].");
+        }
+        std::vector<uint8_t> seen(pixels_, 0u);
+        indices_.assign(sample_indices.begin(), sample_indices.end());
+        for (uint32_t idx : indices_) {
+            if (idx >= pixels_) {
+                throw std::invalid_argument("KSpace2DOperator: sample index out of bounds.");
+            }
+            if (seen[idx] != 0u) {
+                throw std::invalid_argument("KSpace2DOperator: duplicate k-space sample index breaks tight-frame A*A^T=I.");
+            }
+            seen[idx] = 1u;
+        }
+    }
+
+    /* Official fastMRI-protocol 1D Cartesian Phase-Encode subsampling mask (unshifted DFT order):
+     * Full kx readout lines for central low-frequency ACS rows + equispaced outer ky lines. */
+    static std::vector<uint32_t> make_cartesian_1d_mask(
+        size_t height,
+        size_t width,
+        size_t accel_factor,
+        float center_fraction)
+    {
+        if (accel_factor < 1u) accel_factor = 1u;
+        const size_t target_rows = std::max<size_t>(2u, (height + accel_factor / 2u) / accel_factor);
+        size_t acs_rows = static_cast<size_t>(std::llround(static_cast<double>(height) * static_cast<double>(center_fraction)));
+        if (acs_rows < 2u) acs_rows = 2u;
+        if (acs_rows > target_rows) acs_rows = target_rows;
+
+        std::vector<uint8_t> row_mask(height, 0u);
+        const size_t acs_hi = (acs_rows + 1u) / 2u;
+        const size_t acs_lo = acs_rows - acs_hi;
+        for (size_t r = 0; r < acs_hi; ++r) row_mask[r] = 1u;
+        for (size_t r = height - acs_lo; r < height; ++r) row_mask[r] = 1u;
+
+        size_t chosen = acs_rows;
+        std::vector<size_t> rem;
+        rem.reserve(height - acs_rows);
+        for (size_t r = 0; r < height; ++r) {
+            if (row_mask[r] == 0u) rem.push_back(r);
+        }
+        const size_t need = (target_rows > chosen) ? (target_rows - chosen) : 0u;
+        if (need > 0u && !rem.empty()) {
+            for (size_t k = 0; k < need && k < rem.size(); ++k) {
+                const size_t pos = ((2u * k + 1u) * rem.size()) / (2u * need);
+                row_mask[rem[ std::min(pos, rem.size() - 1u) ]] = 1u;
+            }
+            chosen = 0u;
+            for (uint8_t v : row_mask) chosen += v;
+            for (size_t r : rem) {
+                if (chosen >= target_rows) break;
+                if (row_mask[r] == 0u) { row_mask[r] = 1u; ++chosen; }
+            }
+        }
+
+        std::vector<uint32_t> idx;
+        idx.reserve(chosen * width);
+        for (size_t r = 0; r < height; ++r) {
+            if (row_mask[r] != 0u) {
+                for (size_t c = 0; c < width; ++c) {
+                    idx.push_back(static_cast<uint32_t>(r * width + c));
+                }
+            }
+        }
+        return idx;
+    }
+
+    /* Clinical 3D-FSE 2D Variable-Density Phase-Encode Mask on (ky, kx) (unshifted DFT order):
+     * Full central ACS low-frequency circle + radial inverse-polynomial density sampling. */
+    static std::vector<uint32_t> make_variable_density_2d_mask(
+        size_t height,
+        size_t width,
+        size_t accel_factor,
+        size_t acs_radius,
+        uint32_t seed = 20261220u)
+    {
+        const size_t total = height * width;
+        const size_t target = std::max<size_t>(1u, total / std::max<size_t>(1u, accel_factor));
+        std::vector<uint8_t> mask(total, 0u);
+        size_t count = 0u;
+
+        auto freq_coord = [](size_t k, size_t n) noexcept -> double {
+            return (k <= n / 2u) ? static_cast<double>(k) : (static_cast<double>(k) - static_cast<double>(n));
+        };
+
+        for (size_t r = 0; r < height; ++r) {
+            const double fy = freq_coord(r, height);
+            for (size_t c = 0; c < width; ++c) {
+                const double fx = freq_coord(c, width);
+                if (fy * fy + fx * fx <= static_cast<double>(acs_radius * acs_radius)) {
+                    mask[r * width + c] = 1u;
+                    ++count;
+                }
+            }
+        }
+
+        // Deterministic golden-ratio / LCG variable-density importance ranking outside ACS
+        struct Cand { double score; uint32_t idx; };
+        std::vector<Cand> cands;
+        cands.reserve(total - count);
+        uint32_t st = seed ^ 0x9E3779B9u;
+        const double rmax = std::hypot(static_cast<double>(height) * 0.5, static_cast<double>(width) * 0.5);
+        for (size_t r = 0; r < height; ++r) {
+            const double fy = freq_coord(r, height);
+            for (size_t c = 0; c < width; ++c) {
+                const size_t id = r * width + c;
+                if (mask[id] != 0u) continue;
+                const double fx = freq_coord(c, width);
+                st ^= st << 13u; st ^= st >> 17u; st ^= st << 5u;
+                const double u = (static_cast<double>(st & 0x00FFFFFFu) + 0.5) / 16777216.0;
+                const double nr = std::hypot(fy, fx) / std::max(1.0, rmax);
+                const double weight = 1.0 / std::pow(0.18 + nr, 2.2);
+                cands.push_back({ -std::log(u) / weight, static_cast<uint32_t>(id) });
+            }
+        }
+        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.score < b.score; });
+        const size_t need = (target > count) ? std::min(target - count, cands.size()) : 0u;
+        for (size_t i = 0; i < need; ++i) {
+            mask[cands[i].idx] = 1u;
+        }
+
+        std::vector<uint32_t> idx;
+        idx.reserve(target);
+        for (size_t i = 0; i < total; ++i) {
+            if (mask[i] != 0u) idx.push_back(static_cast<uint32_t>(i));
+        }
+        return idx;
+    }
+
+    [[nodiscard]] size_t height() const noexcept { return height_; }
+    [[nodiscard]] size_t width() const noexcept { return width_; }
+    [[nodiscard]] size_t num_kspace_samples() const noexcept { return m_samples_; }
+    [[nodiscard]] size_t domain_dim() const noexcept override { return 2u * pixels_; }
+    [[nodiscard]] size_t range_dim() const noexcept override { return 2u * m_samples_; }
+    [[nodiscard]] bool is_tight_frame() const noexcept override { return true; }
+    [[nodiscard]] const std::vector<uint32_t>& sample_indices() const noexcept { return indices_; }
+
+    void forward(std::span<const float> x, std::span<float> y, MemoryArena& arena) const override {
+        if (x.size() != 2u * pixels_ || y.size() != 2u * m_samples_) {
+            throw std::invalid_argument("KSpace2DOperator::forward dimension mismatch.");
+        }
+        ArenaScope scope(arena);
+        float* scratch = arena.allocate<float>(4u * pixels_, 64);
+        kspace2d_subsampled_forward_avx2(x.data(), y.data(), height_, width_, indices_.data(), m_samples_, scratch);
+    }
+
+    void adjoint(std::span<const float> y, std::span<float> x, MemoryArena& arena) const override {
+        if (y.size() != 2u * m_samples_ || x.size() != 2u * pixels_) {
+            throw std::invalid_argument("KSpace2DOperator::adjoint dimension mismatch.");
+        }
+        ArenaScope scope(arena);
+        float* scratch = arena.allocate<float>(4u * pixels_, 64);
+        kspace2d_subsampled_adjoint_avx2(y.data(), x.data(), height_, width_, indices_.data(), m_samples_, scratch);
+    }
+
+    void pinv(std::span<const float> y, std::span<float> x_range, MemoryArena& arena) const override {
+        adjoint(y, x_range, arena);
+    }
+
+    void compose_range_nullspace(
+        std::span<const float> x_range,
+        std::span<const float> f_y,
+        std::span<float> x_out,
+        MemoryArena& arena) const override
+    {
+        if (x_range.size() != 2u * pixels_ || f_y.size() != 2u * pixels_ || x_out.size() != 2u * pixels_) {
+            throw std::invalid_argument("KSpace2DOperator::compose_range_nullspace dimension mismatch.");
+        }
+        ArenaScope scope(arena);
+        float* scratch = arena.allocate<float>(4u * pixels_, 64);
+        kspace2d_nullspace_compose_avx2(x_range.data(), f_y.data(), x_out.data(), height_, width_, indices_.data(), m_samples_, scratch);
+    }
+
+private:
+    size_t height_{0};
+    size_t width_{0};
+    size_t pixels_{0};
+    size_t m_samples_{0};
+    std::vector<uint32_t> indices_;
+};
+
 } // namespace nn
