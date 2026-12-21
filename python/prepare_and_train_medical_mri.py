@@ -104,23 +104,24 @@ def load_nifti_3d_f32(path: Path) -> Tuple[np.ndarray, float]:
     return vol, max(1e-6, g_range)
 
 
-def extract_brain_16x3_blocks(
-    vols: List[Tuple[np.ndarray, float]],
+def extract_brain_16x3_blocks_from_files(
+    paths: List[Path],
     max_blocks: int,
     rng: np.random.Generator,
     stratified: bool = False,
 ) -> Tuple[np.ndarray, float]:
-    """Extract foreground intracranial 16x16x16 3D MRI blocks (filtering empty air background)."""
+    """Stream NIfTI volumes one at a time (<100 MB RAM) and extract intracranial 16x16x16 3D MRI blocks."""
     candidates = []
     max_global_range = 1.0
-    for vol, g_rng in vols:
+    for p in paths:
+        vol, g_rng = load_nifti_3d_f32(p)
         max_global_range = max(max_global_range, g_rng)
         nz, ny, nx = vol.shape
         fg_thresh = 0.04 * g_rng
         min_std = 0.012 * g_rng
         for z0 in range(8, max(9, nz - 20), 16):
-            for y0 in range(16, max(17, ny - 24), 20):
-                for x0 in range(16, max(17, nx - 24), 20):
+            for y0 in range(16, max(17, ny - 24), 16):
+                for x0 in range(16, max(17, nx - 24), 16):
                     if z0 + 16 > nz or y0 + 16 > ny or x0 + 16 > nx:
                         continue
                     blk = vol[z0:z0 + 16, y0:y0 + 16, x0:x0 + 16]
@@ -129,6 +130,7 @@ def extract_brain_16x3_blocks(
                     s = float(np.std(blk))
                     if s >= min_std:
                         candidates.append((s, blk.copy()))
+        del vol
 
     if not candidates:
         raise RuntimeError("No intracranial 16^3 MRI blocks extracted.")
@@ -144,24 +146,26 @@ def extract_brain_16x3_blocks(
     return out, max_global_range
 
 
-def extract_brain_slab_64x64x16(vol: np.ndarray) -> np.ndarray:
-    """Extract the most anatomically detailed central 64x64x16 (Z=16, Y=64, X=64) intracranial brain slab."""
+def extract_brain_slab(vol: np.ndarray, nx_s: int, ny_s: int, nz_s: int) -> np.ndarray:
+    """Extract the most anatomically detailed central (nz_s, ny_s, nx_s) intracranial brain slab."""
     nz, ny, nx = vol.shape
     best_std = -1.0
     best = None
-    for z0 in range(max(0, nz // 4), max(1, (3 * nz) // 4 - 16), 8):
-        for y0 in range(max(0, ny // 4), max(1, (3 * ny) // 4 - 64), 16):
-            for x0 in range(max(0, nx // 4), max(1, (3 * nx) // 4 - 64), 16):
-                if z0 + 16 > nz or y0 + 64 > ny or x0 + 64 > nx:
+    for z0 in range(max(0, nz // 6), max(1, (5 * nz) // 6 - nz_s), 8):
+        for y0 in range(max(0, ny // 6), max(1, (5 * ny) // 6 - ny_s), 16):
+            for x0 in range(max(0, nx // 6), max(1, (5 * nx) // 6 - nx_s), 16):
+                if z0 + nz_s > nz or y0 + ny_s > ny or x0 + nx_s > nx:
                     continue
-                slab = vol[z0:z0 + 16, y0:y0 + 64, x0:x0 + 64]
+                slab = vol[z0:z0 + nz_s, y0:y0 + ny_s, x0:x0 + nx_s]
                 s = float(np.std(slab))
                 if s > best_std:
                     best_std = s
                     best = slab.copy()
     if best is None:
-        cz, cy, cx = max(0, (nz - 16) // 2), max(0, (ny - 64) // 2), max(0, (nx - 64) // 2)
-        best = vol[cz:cz + 16, cy:cy + 64, cx:cx + 64].copy()
+        cz = max(0, (nz - nz_s) // 2)
+        cy = max(0, (ny - ny_s) // 2)
+        cx = max(0, (nx - nx_s) // 2)
+        best = vol[cz:cz + nz_s, cy:cy + ny_s, cx:cx + nx_s].copy()
     return np.ascontiguousarray(best, dtype=np.float32)
 
 
@@ -637,12 +641,49 @@ def train_3d_mri_dct_v6(
     return out_path
 
 
+def write_mmri_v2_pack(
+    out_path: Path,
+    slices_128: np.ndarray,
+    slices_256: np.ndarray,
+    t1_blks: np.ndarray,
+    t2_blks: np.ndarray,
+    mra_blks: np.ndarray,
+    iop_blks: np.ndarray,
+    ranges_4: Tuple[float, float, float, float],
+    slab: np.ndarray,
+    rng_slab: float,
+) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    nz_s, ny_s, nx_s = slab.shape
+    with open(out_path, "wb") as f:
+        f.write(struct.pack("<2I", MMRI_MAGIC, 2))
+        f.write(struct.pack(
+            "<8I",
+            len(slices_128), 128,
+            len(slices_256), 256,
+            len(t1_blks), len(t2_blks), len(mra_blks), len(iop_blks),
+        ))
+        f.write(struct.pack("<4f", *ranges_4))
+        f.write(struct.pack("<3If", nx_s, ny_s, nz_s, rng_slab))
+        f.write(np.ascontiguousarray(slices_128, dtype="<f4").tobytes())
+        if len(slices_256) > 0:
+            f.write(np.ascontiguousarray(slices_256, dtype="<f4").tobytes())
+        f.write(np.ascontiguousarray(t1_blks, dtype="<f4").tobytes())
+        f.write(np.ascontiguousarray(t2_blks, dtype="<f4").tobytes())
+        f.write(np.ascontiguousarray(mra_blks, dtype="<f4").tobytes())
+        if len(iop_blks) > 0:
+            f.write(np.ascontiguousarray(iop_blks, dtype="<f4").tobytes())
+        f.write(np.ascontiguousarray(slab, dtype="<f4").tobytes())
+    print(f"[fixture-v2] Wrote {out_path} ({out_path.stat().st_size / 1048576:.2f} MB).")
+
+
 def main() -> None:
     root = Path(__file__).resolve().parent.parent
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-dir", type=Path, default=root / "datasets" / "medical_mri")
     ap.add_argument("--models-dir", type=Path, default=root / "models")
     ap.add_argument("--out-fixture", type=Path, default=root / "benchmarks" / "08_medical_mri" / "medical_mri_heldout.bin")
+    ap.add_argument("--out-large-eval", type=Path, default=root / "datasets" / "medical_mri" / "medical_mri_large_eval.bin")
     ap.add_argument("--seed", type=int, default=20261220)
     ap.add_argument("--skip-2d-train", action="store_true", help="Reuse existing trained 2D k-space CNNW v7 models if present")
     ap.add_argument("--skip-3d-train", action="store_true", help="Reuse existing trained 3D IXI models if present")
@@ -652,22 +693,32 @@ def main() -> None:
     fft_diff = verify_c_avx2_fft2d_parity(64, 64)
     print(f"[parity-gate] PyTorch torch.fft.fft2(norm='ortho') <-> C11 fft2d_complex_forward_avx2 max_diff = {fft_diff:.2e}")
 
-    # 1. Load & Split Stanford Raw Complex k-Space Patient Scans (strictly disjoint patients!)
+    # 1. Load & Split Multi-Patient Stanford Raw Complex k-Space Cohort (strictly disjoint patients!)
     stanford_files = sorted((args.data_dir / "stanford_kspace").glob("*.h5"))
     if len(stanford_files) < 2:
         raise RuntimeError(f"Expected >= 2 distinct Stanford patient .h5 scans, found {len(stanford_files)}")
 
-    train_h5 = stanford_files[:-1]
-    heldout_h5 = stanford_files[-1]
+    n_test_patients = 3 if len(stanford_files) >= 6 else (2 if len(stanford_files) >= 4 else 1)
+    train_h5 = stanford_files[:-n_test_patients]
+    heldout_h5 = stanford_files[-n_test_patients:]
     print(f"[stanford-kspace] Train patients ({len(train_h5)}): {[p.name for p in train_h5]}")
-    print(f"[stanford-kspace] Held-Out Unseen Patient: {heldout_h5.name}")
+    print(f"[stanford-kspace] Held-Out Unseen Patients ({len(heldout_h5)}): {[p.name for p in heldout_h5]}")
 
-    train_slices = np.concatenate([extract_stanford_complex_slices(p, SLICE_DIM) for p in train_h5], axis=0)
-    test_slices_all = extract_stanford_complex_slices(heldout_h5, SLICE_DIM)
-    k_test = min(12, len(test_slices_all))
-    sel_s = np.linspace(0, len(test_slices_all) - 1, k_test, dtype=np.int64)
-    test_slices = np.ascontiguousarray(test_slices_all[sel_s], dtype="<f4")
-    print(f"[stanford-kspace] Extracted {len(train_slices)} train complex slices, {len(test_slices)} held-out complex slices ({SLICE_DIM}x{SLICE_DIM}).")
+    train_slices = np.concatenate([extract_stanford_complex_slices(p, 128) for p in train_h5], axis=0)
+    test_128_all = np.concatenate([extract_stanford_complex_slices(p, 128) for p in heldout_h5], axis=0)
+    test_256_all = np.concatenate([extract_stanford_complex_slices(p, 256) for p in heldout_h5], axis=0)
+
+    sel_128_large = np.linspace(0, len(test_128_all) - 1, min(48, len(test_128_all)), dtype=np.int64)
+    sel_256_large = np.linspace(0, len(test_256_all) - 1, min(20, len(test_256_all)), dtype=np.int64)
+    sel_128_fast  = np.linspace(0, len(test_128_all) - 1, min(12, len(test_128_all)), dtype=np.int64)
+
+    test_128_large = test_128_all[sel_128_large]
+    test_256_large = test_256_all[sel_256_large]
+    test_128_fast  = test_128_all[sel_128_fast]
+    print(
+        f"[stanford-kspace] Train 128x128 slices={len(train_slices)} | "
+        f"Held-Out Large: {len(test_128_large)}x(128^2) + {len(test_256_large)}x(256^2)"
+    )
 
     m2d_h8  = args.models_dir / "unrolled_2d_mri_kspace_v7_fast_h8.bin"
     m2d_h16 = args.models_dir / "unrolled_2d_mri_kspace_v7_h16.bin"
@@ -675,62 +726,70 @@ def main() -> None:
         train_kspace_cnnw_v7(train_slices, args.models_dir, "unrolled_2d_mri_kspace_v7_fast_h8.bin", num_steps=1, hidden_channels=8, epochs=45, lr=3.2e-3, seed=args.seed)
         train_kspace_cnnw_v7(train_slices, args.models_dir, "unrolled_2d_mri_kspace_v7_h16.bin",     num_steps=3, hidden_channels=16, epochs=45, lr=2.5e-3, seed=args.seed + 7)
     else:
-        print("[stanford-kspace] Reusing already-trained CNNW v7 models (train scans have ratio=1.0 single-echo).")
+        print("[stanford-kspace] Reusing already-trained CNNW v7 models.")
 
-    # 2. Load & Split IXI Multi-Hospital 3D Brain MRI (Train: Guy's 1.5T T1 ONLY | Eval: Hammersmith 3.0T T1/T2/MRA!)
+    # 2. Load & Split 3-Hospital / 2-Manufacturer IXI 3D Brain Cohort:
+    #    Train ONLY: Guy's Hospital (Philips 1.5T T1)
+    #    Eval ONLY : Hammersmith (Philips 3.0T T1, T2, MRA) + Institute of Psychiatry (GE 1.5T Cross-Vendor T1!)
     guys_t1_files = sorted((args.data_dir / "ixi_t1").glob("*-Guys-*-T1.nii.gz"))
     hh_t1_files   = sorted((args.data_dir / "ixi_t1").glob("*-HH-*-T1.nii.gz"))
     hh_t2_files   = sorted((args.data_dir / "ixi_t2").glob("*-HH-*-T2.nii.gz"))
     hh_mra_files  = sorted((args.data_dir / "ixi_mra").glob("*-HH-*-MRA.nii.gz"))
+    iop_files = sorted((args.data_dir / "ixi_t1").glob("*-IOP-*.nii.gz")) + sorted((args.data_dir / "ixi_t2").glob("*-IOP-*.nii.gz"))
     if not (guys_t1_files and hh_t1_files and hh_t2_files and hh_mra_files):
         raise RuntimeError("Missing Guy's 1.5T or Hammersmith 3.0T NIfTI volumes in datasets/medical_mri/ixi_*")
 
     print(
-        f"[ixi-3d] Train Guy's 1.5T T1: {len(guys_t1_files)} vols | "
-        f"Held-Out Hammersmith 3.0T -> T1: {len(hh_t1_files)}, T2: {len(hh_t2_files)}, MRA: {len(hh_mra_files)}"
+        f"[ixi-3d] Train Guy's (Philips 1.5T T1): {len(guys_t1_files)} vols | "
+        f"Held-Out HH (Philips 3.0T) -> T1:{len(hh_t1_files)}, T2:{len(hh_t2_files)}, MRA:{len(hh_mra_files)} | "
+        f"IOP (GE 1.5T Cross-Vendor T1+T2) -> {len(iop_files)} vols"
     )
 
     m3d_h4 = args.models_dir / "unrolled_3d_mri_dct_v6_fast_h4.bin"
     m3d_h8 = args.models_dir / "unrolled_3d_mri_dct_v6_h8.bin"
     if not (args.skip_3d_train and m3d_h4.exists() and m3d_h8.exists()):
-        guys_vols = [load_nifti_3d_f32(p) for p in guys_t1_files]
-        train_3d_blocks, _ = extract_brain_16x3_blocks(guys_vols, max_blocks=560, rng=rng, stratified=False)
-        del guys_vols
-
+        train_3d_blocks, _ = extract_brain_16x3_blocks_from_files(guys_t1_files, max_blocks=800, rng=rng, stratified=False)
         train_3d_mri_dct_v6(train_3d_blocks, args.models_dir, "unrolled_3d_mri_dct_v6_fast_h4.bin", hidden_channels=4, epochs=36, lr=4.0e-3, seed=args.seed)
         train_3d_mri_dct_v6(train_3d_blocks, args.models_dir, "unrolled_3d_mri_dct_v6_h8.bin",      hidden_channels=8, epochs=36, lr=3.5e-3, seed=args.seed + 13)
     else:
-        print("[ixi-3d] Reusing already-trained Guy's 1.5T T1 models (unrolled_3d_mri_dct_v6_fast_h4/h8.bin).")
+        print("[ixi-3d] Reusing already-trained Guy's 1.5T T1 models.")
 
-    hh_t1_vols  = [load_nifti_3d_f32(p) for p in hh_t1_files]
-    hh_t2_vols  = [load_nifti_3d_f32(p) for p in hh_t2_files]
-    hh_mra_vols = [load_nifti_3d_f32(p) for p in hh_mra_files]
+    t1_large,  rng_t1  = extract_brain_16x3_blocks_from_files(hh_t1_files,  max_blocks=256, rng=rng, stratified=True)
+    t2_large,  rng_t2  = extract_brain_16x3_blocks_from_files(hh_t2_files,  max_blocks=256, rng=rng, stratified=True)
+    mra_large, rng_mra = extract_brain_16x3_blocks_from_files(hh_mra_files, max_blocks=256, rng=rng, stratified=True)
+    if iop_files:
+        iop_large, rng_iop = extract_brain_16x3_blocks_from_files(iop_files, max_blocks=256, rng=rng, stratified=True)
+    else:
+        iop_large, rng_iop = np.empty((0, 16, 16, 16), dtype=np.float32), 1.0
 
-    t1_blks,  rng_t1  = extract_brain_16x3_blocks(hh_t1_vols,  max_blocks=32, rng=rng, stratified=True)
-    t2_blks,  rng_t2  = extract_brain_16x3_blocks(hh_t2_vols,  max_blocks=32, rng=rng, stratified=True)
-    mra_blks, rng_mra = extract_brain_16x3_blocks(hh_mra_vols, max_blocks=32, rng=rng, stratified=True)
-    brain_slab = extract_brain_slab_64x64x16(hh_t1_vols[0][0])
-    rng_slab = hh_t1_vols[0][1]
+    slab_vol, rng_slab = load_nifti_3d_f32(hh_t1_files[0])
+    slab_large = extract_brain_slab(slab_vol, 128, 128, 32)
+    slab_fast  = extract_brain_slab(slab_vol, 64, 64, 16)
+    del slab_vol
 
-    # 3. Export Compact Deterministic Held-Out Fixture ("MMRI" v1)
-    args.out_fixture.parent.mkdir(parents=True, exist_ok=True)
-    with open(args.out_fixture, "wb") as f:
-        f.write(struct.pack(
-            "<8I",
-            MMRI_MAGIC, 1,
-            len(test_slices), SLICE_DIM, SLICE_DIM,
-            len(t1_blks), len(t2_blks), len(mra_blks),
-        ))
-        f.write(struct.pack("<3f", rng_t1, rng_t2, rng_mra))
-        # Slab dimensions in C++ benchmark: NX=64, NY=64, NZ=16 (brain_slab is shaped (16, 64, 64) -> (Z, Y, X))
-        f.write(struct.pack("<3If", 64, 64, 16, rng_slab))
-        f.write(np.ascontiguousarray(test_slices, dtype="<f4").tobytes())
-        f.write(np.ascontiguousarray(t1_blks, dtype="<f4").tobytes())
-        f.write(np.ascontiguousarray(t2_blks, dtype="<f4").tobytes())
-        f.write(np.ascontiguousarray(mra_blks, dtype="<f4").tobytes())
-        f.write(np.ascontiguousarray(brain_slab, dtype="<f4").tobytes())
+    def sub32(arr: np.ndarray) -> np.ndarray:
+        if len(arr) == 0:
+            return arr
+        idx = np.linspace(0, len(arr) - 1, min(24, len(arr)), dtype=np.int64)
+        return arr[idx]
 
-    print(f"[fixture] Wrote {args.out_fixture} ({args.out_fixture.stat().st_size / 1048576:.2f} MB).")
+    ranges_4 = (rng_t1, rng_t2, rng_mra, rng_iop)
+
+    # A) Massive Held-Out Clinical Stress Dataset (1,024 3D blocks + 48x128^2 + 20x256^2 + 128x128x32 slab)
+    write_mmri_v2_pack(
+        args.out_large_eval,
+        test_128_large, test_256_large,
+        t1_large, t2_large, mra_large, iop_large,
+        ranges_4, slab_large, rng_slab,
+    )
+
+    # B) Compact Git-Tracked CTest Fixture (<3.8 MB, fast <1.2s execution)
+    write_mmri_v2_pack(
+        args.out_fixture,
+        test_128_fast, np.empty((0, 2, 256, 256), dtype=np.float32),
+        sub32(t1_large), sub32(t2_large), sub32(mra_large), sub32(iop_large),
+        ranges_4, slab_fast, rng_slab,
+    )
 
 
 if __name__ == "__main__":
